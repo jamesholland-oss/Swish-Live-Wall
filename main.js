@@ -39,7 +39,8 @@ const DEFAULT_APP_CONFIG = {
   agentEnrollmentKey: '',
   obsWebSocketHost: '127.0.0.1',
   obsWebSocketPort: 4455,
-  obsWebSocketPassword: ''
+  obsWebSocketPassword: '',
+  displayLayout: 'auto'
 };
 
 let mainWindow = null;
@@ -726,7 +727,10 @@ function registerIpc() {
       agentEnrollmentKey: patch?.agentEnrollmentKey,
       obsWebSocketHost: patch?.obsWebSocketHost,
       obsWebSocketPort: patch?.obsWebSocketPort,
-      obsWebSocketPassword: patch?.obsWebSocketPassword
+      obsWebSocketPassword: patch?.obsWebSocketPassword,
+      displayLayout: ['auto', 'landscape-5x2', 'portrait-3x4'].includes(patch?.displayLayout)
+        ? patch.displayLayout
+        : undefined
     };
     Object.keys(allowed).forEach((key) => allowed[key] === undefined && delete allowed[key]);
     const config = saveAppConfig(allowed);
