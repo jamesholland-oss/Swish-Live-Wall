@@ -114,12 +114,31 @@
         <button id="settingsCloseBtn" class="icon-action">✕</button>
       </div>
       <div class="settings-body">
-        <div class="settings-row">
-          <div>
-            <strong>Current Role</strong>
-            <span id="currentRoleLabel">—</span>
+        <div class="settings-section">
+          <div class="settings-section-title">LIVE WALL DISPLAY</div>
+          <label class="settings-field">
+            <span>Layout Profile</span>
+            <select id="displayLayoutSelect">
+              <option value="auto">Auto</option>
+              <option value="landscape-5x2">Landscape 5×2 (16:9)</option>
+              <option value="portrait-3x4">Portrait 3×4 (9:16)</option>
+            </select>
+          </label>
+          <div id="displayLayoutHint" class="settings-hint">Automatically adapts the grid to the number of streams.</div>
+          <div class="settings-actions">
+            <button id="saveDisplaySettingsBtn" class="primary">Apply Display Layout</button>
           </div>
-          <button id="changeRoleBtn" class="ghost">Change Role</button>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-section-title">DEVICE</div>
+          <div class="settings-row">
+            <div>
+              <strong>Current Role</strong>
+              <span id="currentRoleLabel">—</span>
+            </div>
+            <button id="changeRoleBtn" class="ghost">Change Role</button>
+          </div>
         </div>
       </div>
     </div>
