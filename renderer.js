@@ -53,6 +53,9 @@ const els = {
   setupSaveBtn: $('setupSaveBtn'),
   settingsModal: $('settingsModal'),
   settingsCloseBtn: $('settingsCloseBtn'),
+  displayLayoutSelect: $('displayLayoutSelect'),
+  displayLayoutHint: $('displayLayoutHint'),
+  saveDisplaySettingsBtn: $('saveDisplaySettingsBtn'),
   currentRoleLabel: $('currentRoleLabel'),
   changeRoleBtn: $('changeRoleBtn'),
   loginModal: $('loginModal'),
@@ -501,9 +504,17 @@ function applyDisplayOnlyGrid(count) {
     return;
   }
 
-  const layout = displayGridForCount(Math.max(1, count));
+  const profile = appConfig.displayLayout || 'auto';
+  const layout =
+    profile === 'landscape-5x2'
+      ? { columns: 5, rows: 2 }
+      : profile === 'portrait-3x4'
+        ? { columns: 3, rows: 4 }
+        : displayGridForCount(Math.max(1, count));
+
   els.wallGrid.style.setProperty('--wall-columns', String(layout.columns));
   els.wallGrid.style.setProperty('--wall-rows', String(layout.rows));
+  els.wallGrid.dataset.layoutProfile = profile;
 }
 
 function renderWall() {
@@ -1010,13 +1021,42 @@ function roleLabel(role) {
   return 'Not configured';
 }
 
+function displayLayoutHint(layout) {
+  if (layout === 'landscape-5x2') {
+    return 'Landscape 16:9 profile: 5 columns × 2 rows. Best for standard horizontal TVs.';
+  }
+  if (layout === 'portrait-3x4') {
+    return 'Portrait 9:16 profile: 3 columns × 4 rows. Best for vertically mounted displays.';
+  }
+  return 'Auto adapts the grid to the number of streams on this display.';
+}
+
+function syncDisplaySettingsUi() {
+  const layout = ['auto', 'landscape-5x2', 'portrait-3x4'].includes(appConfig.displayLayout)
+    ? appConfig.displayLayout
+    : 'auto';
+  els.displayLayoutSelect.value = layout;
+  els.displayLayoutHint.textContent = displayLayoutHint(layout);
+}
+
 function openSettings() {
   els.currentRoleLabel.textContent = roleLabel(appConfig.role);
+  syncDisplaySettingsUi();
   els.settingsModal.classList.remove('hidden');
 }
 
 function closeSettings() {
   els.settingsModal.classList.add('hidden');
+}
+
+async function saveDisplaySettings() {
+  const displayLayout = els.displayLayoutSelect.value;
+  if (!['auto', 'landscape-5x2', 'portrait-3x4'].includes(displayLayout)) return;
+
+  appConfig = await window.swish.saveAppConfig({ displayLayout });
+  syncDisplaySettingsUi();
+
+  if (currentPage === 'wall') renderWall();
 }
 
 function openRolePickerFromSettings() {
@@ -1082,6 +1122,10 @@ function bindEvents() {
   els.settingsBtn.addEventListener('click', openSettings);
   els.wallSettingsBtn.addEventListener('click', openSettings);
   els.settingsCloseBtn.addEventListener('click', closeSettings);
+  els.displayLayoutSelect.addEventListener('change', () => {
+    els.displayLayoutHint.textContent = displayLayoutHint(els.displayLayoutSelect.value);
+  });
+  els.saveDisplaySettingsBtn.addEventListener('click', saveDisplaySettings);
   els.changeRoleBtn.addEventListener('click', openRolePickerFromSettings);
 
   els.signInBtn.addEventListener('click', openLogin);
