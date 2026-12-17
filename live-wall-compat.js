@@ -20,7 +20,7 @@ function wallConfigSignature() {
   // Room assignment is metadata only. Do not include roomId here because
   // linking a stream to a monitored room must never recreate the provider
   // webview/session.
-  return streams.map((stream) => [
+  return appConfig.role + '|' + streams.map((stream) => [
     stream.id,
     stream.name,
     stream.url,
@@ -196,6 +196,131 @@ function fanaticsUrlWithBypass(rawUrl) {
   return value;
 }
 
+// Office playback watchdog. No recording, network probes, or media copying.
+// Keep retries bounded and only touch webviews on the Display Only wall.
+const officePlaybackState = new WeakMap();
+
+function playbackState(view) {
+  if (!officePlaybackState.has(view)) {
+    officePlaybackState.set(view, { failed: false, lastTime: null, stalled: 0, played: false, lastRefresh: 0, busy: false });
+  }
+  return officePlaybackState.get(view);
+}
+
+function configuredViewerUrl(stream) {
+  const url = safeUrl(stream?.url);
+  return platformFor(stream || {}) === 'Fanatics' ? fanaticsUrlWithBypass(url) : url;
+}
+
+function refreshWallStream(view, stream) {
+  if (!view?.isConnected) return;
+  const state = playbackState(view);
+  state.lastRefresh = Date.now();
+  state.stalled = 0;
+  state.lastTime = null;
+  state.played = false;
+  state.failed = false;
+  try {
+    // On the office wall, return to the correct configured channel, rather
+    // than reloading a page the provider may have redirected us to.
+    const url = appConfig.role === 'wall' ? configuredViewerUrl(stream) : '';
+    if (url) Promise.resolve(view.loadURL(url)).catch(() => { state.failed = true; });
+    else view.reload();
+  } catch (_) { state.failed = true; }
+}
+
+function refreshDisplayedStreams() {
+  const tiles = [...els.wallGrid.querySelectorAll('.stream-tile:not(.filter-hidden)')];
+  const targets = tiles.map((tile) => ({
+    view: tile.querySelector('webview'),
+    stream: streams.find((stream) => stream.id === tile.dataset.streamId)
+  })).filter(({ view, stream }) => view && stream);
+  if (!targets.length || els.refreshAllBtn.disabled) return;
+  els.refreshAllBtn.disabled = true;
+  els.refreshAllBtn.textContent = 'Refreshing…';
+  // Stagger connection requests so nine players don't all reconnect at once.
+  targets.forEach(({ view, stream }, i) => setTimeout(() => {
+    refreshWallStream(view, stream);
+  }, i * 400));
+  setTimeout(() => {
+    els.refreshAllBtn.disabled = false;
+    els.refreshAllBtn.textContent = '↻ Refresh Streams';
+  }, targets.length * 400);
+}
+
+function officePlayerProbe(mayResume) {
+  const visible = (el) => {
+    const r = el.getBoundingClientRect();
+    const style = getComputedStyle(el);
+    return r.width > 2 && r.height > 2 && style.display !== 'none' &&
+      style.visibility !== 'hidden' && Number(style.opacity) > 0;
+  };
+  const isFanatics = location.hostname === 'fanatics.live' || location.hostname.endsWith('.fanatics.live');
+  if (isFanatics) {
+    // Only acknowledge a specifically labelled playback-continuation prompt;
+    // never click generic "continue", purchase, sign-in or other buttons.
+    const buttons = [...document.querySelectorAll('button,[role="button"]')];
+    const confirm = buttons.find((button) => {
+      if (!visible(button) || button.disabled || button.getAttribute('aria-disabled') === 'true') return false;
+      const label = (button.getAttribute('aria-label') || button.innerText || '').trim().toLowerCase().replace(/[’]/g, "'");
+      if (/^(yes,? )?i('m| am) still watching[.!]?$/.test(label)) return true;
+      const dialog = button.closest('[role="dialog"],[aria-modal="true"],dialog');
+      return /^(continue watching|keep watching)[.!]?$/.test(label) &&
+        dialog && /still (watching|there)/i.test(dialog.innerText || '');
+    });
+    if (confirm) confirm.click();
+  }
+  const video = [...document.querySelectorAll('video')].filter((el) => visible(el) && el.videoWidth > 0)
+    .sort((a, b) => b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight)[0];
+  if (!video) return null;
+  if (mayResume && video.paused && !video.ended && video.readyState >= 2) {
+    video.play().catch(() => {});
+  }
+  return { time: video.currentTime, paused: video.paused, ended: video.ended };
+}
+
+async function checkOfficePlayback(view, stream) {
+  if (!view?.isConnected || appConfig.role !== 'wall') return;
+  const state = playbackState(view);
+  if (state.busy) return;
+  const mayRefresh = () => Date.now() - state.lastRefresh >= 120000;
+  if (state.failed) {
+    if (mayRefresh()) refreshWallStream(view, stream);
+    return;
+  }
+  state.busy = true;
+  try {
+    if (view.isLoading()) return;
+    const sample = await view.executeJavaScript(
+      '(' + officePlayerProbe.toString() + ')(' + JSON.stringify(state.played) + ')'
+    );
+    if (appConfig.role !== 'wall' || !view.isConnected) return;
+    if (!sample || sample.ended || !Number.isFinite(sample.time)) {
+      state.lastTime = null;
+      state.stalled = 0;
+      state.played = false;
+      return;
+    }
+    const advancing = state.lastTime !== null && Math.abs(sample.time - state.lastTime) > 0.1;
+    if (advancing && !sample.paused) state.played = true;
+    state.stalled = state.played && !advancing ? state.stalled + 1 : 0;
+    state.lastTime = sample.time;
+    // Three consecutive 20-second samples without progress on a previously
+    // playing video trigger a single reconnect, with a two-minute cooldown.
+    if (state.stalled >= 3 && mayRefresh()) refreshWallStream(view, stream);
+  } catch (_) {
+    // A navigating or not-yet-ready guest is normal; do not spin on it.
+  } finally { state.busy = false; }
+}
+
+setInterval(() => {
+  if (appConfig.role !== 'wall') return;
+  els.wallGrid.querySelectorAll('.stream-tile:not(.filter-hidden)').forEach((tile) => {
+    const stream = streams.find((candidate) => candidate.id === tile.dataset.streamId);
+    if (stream) checkOfficePlayback(tile.querySelector('webview'), stream);
+  });
+}, 20000);
+
 function loadFanaticsShop(view) {
   if (!view?.isConnected) return;
   const current = currentViewUrl(view);
@@ -332,9 +457,9 @@ function updateStreamLivePresentation(tile, stream) {
     // If Fanatics was previously parked on the shop page by live-status logic,
     // return it to the stream's configured URL for the public multiview.
     if (platformFor(stream) === 'Fanatics') {
-      const configuredUrl = safeUrl(stream.url);
+      const configuredUrl = configuredViewerUrl(stream);
       const current = currentViewUrl(view);
-      if (configuredUrl && (!current || current.startsWith(FANATICS_SHOP_URL))) {
+      if (configuredUrl && current.startsWith(FANATICS_SHOP_URL)) {
         try { view?.loadURL(configuredUrl); } catch (_) {}
       }
     }
@@ -446,7 +571,7 @@ async function applyWhatnotCleanPresentation(view, stream) {
 }
 
 function createLegacyStreamWebview(stream) {
-  const url = safeUrl(stream.url);
+  const url = configuredViewerUrl(stream);
   if (!url) return null;
 
   const view = document.createElement('webview');
@@ -461,7 +586,7 @@ function createLegacyStreamWebview(stream) {
   view.setAttribute('useragent', ua);
   view.setAttribute(
     'webpreferences',
-    'contextIsolation=yes,nodeIntegration=no,sandbox=yes,spellcheck=no,backgroundThrottling=yes'
+    'contextIsolation=yes,nodeIntegration=no,sandbox=yes,spellcheck=no,backgroundThrottling=' + (appConfig.role === 'wall' ? 'no' : 'yes')
   );
 
   const applyProviderPresentation = () => {
@@ -487,7 +612,12 @@ function createLegacyStreamWebview(stream) {
     } catch (_) {}
   });
 
+  view.addEventListener('did-fail-load', (event) => {
+    if (event.isMainFrame && event.errorCode !== -3) playbackState(view).failed = true;
+  });
+  view.addEventListener('render-process-gone', () => { playbackState(view).failed = true; });
   view.addEventListener('did-finish-load', () => {
+    playbackState(view).failed = false;
     applyProviderPresentation();
     applyStreamAudioState(view, streamMuted(stream.id));
     applyWhatnotCleanPresentation(view, stream).catch(() => {});
@@ -581,7 +711,7 @@ function buildLegacyWallTile(stream) {
   refresh.title = 'Refresh this stream';
   refresh.addEventListener('click', (event) => {
     event.stopPropagation();
-    tile.querySelector('webview')?.reload();
+    refreshWallStream(tile.querySelector('webview'), stream);
   });
 
   // Standard wall only for now: keep the controls minimal and avoid
@@ -637,9 +767,11 @@ function tileMatchesActiveFilter(tile) {
 
 function applyWallFilterWithoutReload() {
   let visibleCount = 0;
+  const displayIds = new Set(streamsForDisplayLayout(streams).map((stream) => stream.id));
 
   els.wallGrid.querySelectorAll('.stream-tile').forEach((tile) => {
-    const visible = appConfig.role === 'wall' ? true : tileMatchesActiveFilter(tile);
+    const visible = displayIds.has(tile.dataset.streamId) &&
+      (appConfig.role === 'wall' || tileMatchesActiveFilter(tile));
     tile.classList.toggle('filter-hidden', !visible);
     if (visible) visibleCount += 1;
   });
@@ -682,22 +814,38 @@ function syncWallRoomBindings() {
 // filters do not rebuild the provider webviews.
 renderWall = function renderWallCompat() {
   const signature = wallConfigSignature();
-  const alreadyBuilt = els.wallGrid.querySelectorAll('.stream-tile').length > 0;
-
-  if (['wall', 'control'].includes(appConfig.role) && typeof applyDisplayOnlyGrid === 'function') {
+  const displayStreams = streamsForDisplayLayout(streams);
+  // Display Only does not mount unused streams, saving a whole guest player.
+  // Control Center retains its other webviews for Room View.
+  const mountedStreams = appConfig.role === 'wall' ? displayStreams : streams;
+  if (['wall', 'control'].includes(appConfig.role)) {
     const visibleCount = appConfig.role === 'wall'
-      ? streams.length
-      : streams.filter((stream) => tileMatchesActiveFilter({ dataset: { streamId: stream.id } })).length;
-    applyDisplayOnlyGrid(visibleCount || streams.length);
+      ? displayStreams.length
+      : displayStreams.filter((stream) => tileMatchesActiveFilter({ dataset: { streamId: stream.id } })).length;
+    applyDisplayOnlyGrid(visibleCount || displayStreams.length);
   }
 
-  if (!alreadyBuilt || signature !== liveWallCompatState.configSignature) {
+  if (signature !== liveWallCompatState.configSignature) {
     restorePortaledWallStream();
     exitCompatFullscreen(false);
     els.wallGrid.innerHTML = '';
-    streams.forEach((stream) => els.wallGrid.append(buildLegacyWallTile(stream)));
     liveWallCompatState.configSignature = signature;
   }
+
+  // Layout changes alone must not tear down the other nine sessions.
+  const mountedIds = new Set(mountedStreams.map((stream) => stream.id));
+  const existing = new Map();
+  els.wallGrid.querySelectorAll('.stream-tile').forEach((tile) => {
+    if (!mountedIds.has(tile.dataset.streamId)) tile.remove();
+    else existing.set(tile.dataset.streamId, tile);
+  });
+  mountedStreams.forEach((stream, index) => {
+    if (existing.has(stream.id)) return;
+    const next = mountedStreams.slice(index + 1).find((candidate) => existing.has(candidate.id));
+    const tile = buildLegacyWallTile(stream);
+    els.wallGrid.insertBefore(tile, next ? existing.get(next.id) : null);
+    existing.set(stream.id, tile);
+  });
 
   syncWallRoomBindings();
   applyWallFilterWithoutReload();

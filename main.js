@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, session, net, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, session, net, shell, powerSaveBlocker } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { execFile } = require('child_process');
@@ -45,6 +45,27 @@ const DEFAULT_APP_CONFIG = {
 
 let mainWindow = null;
 let stopAgent = null;
+let displayPowerBlocker = null;
+
+function syncDisplayPlayback(role) {
+  const displayOnly = role === 'wall' && mainWindow && !mainWindow.isDestroyed();
+  if (displayOnly) {
+    if (displayPowerBlocker === null) {
+      displayPowerBlocker = powerSaveBlocker.start('prevent-display-sleep');
+    }
+    mainWindow.webContents.backgroundThrottling = false;
+    mainWindow.setMinimumSize(480, 500);
+  } else {
+    if (displayPowerBlocker !== null) {
+      powerSaveBlocker.stop(displayPowerBlocker);
+      displayPowerBlocker = null;
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.backgroundThrottling = true;
+      mainWindow.setMinimumSize(role === 'agent' ? 460 : 1100, role === 'agent' ? 320 : 650);
+    }
+  }
+}
 
 function jsonPath(name) {
   return path.join(app.getPath('userData'), name);
@@ -286,14 +307,15 @@ function createWindow() {
     return mainWindow;
   }
 
-  const isAgent = loadAppConfig().role === 'agent';
+  const role = loadAppConfig().role;
+  const isAgent = role === 'agent';
   if (isAgent && process.platform === 'darwin' && app.dock) app.dock.show();
 
   mainWindow = new BrowserWindow({
     width: isAgent ? 560 : 1920,
     height: isAgent ? 390 : 1080,
-    minWidth: isAgent ? 460 : 1100,
-    minHeight: isAgent ? 320 : 650,
+    minWidth: isAgent ? 460 : role === 'wall' ? 480 : 1100,
+    minHeight: isAgent ? 320 : role === 'wall' ? 500 : 650,
     resizable: true,
     backgroundColor: '#07090d',
     title: 'Swish Control',
@@ -305,7 +327,7 @@ function createWindow() {
       nodeIntegration: false,
       webviewTag: true,
       spellcheck: false,
-      backgroundThrottling: true,
+      backgroundThrottling: role !== 'wall',
       devTools: true
     }
   });
@@ -316,12 +338,14 @@ function createWindow() {
     webPreferences.contextIsolation = true;
     webPreferences.sandbox = true;
     webPreferences.spellcheck = false;
-    webPreferences.backgroundThrottling = true;
+    webPreferences.backgroundThrottling = loadAppConfig().role !== 'wall';
   });
 
+  syncDisplayPlayback(role);
   mainWindow.once('ready-to-show', () => mainWindow?.show());
   mainWindow.on('closed', () => {
     mainWindow = null;
+    syncDisplayPlayback('');
     if (loadAppConfig().role === 'agent' && process.platform === 'darwin' && app.dock) app.dock.hide();
   });
   mainWindow.loadFile('index.html');
@@ -728,13 +752,14 @@ function registerIpc() {
       obsWebSocketHost: patch?.obsWebSocketHost,
       obsWebSocketPort: patch?.obsWebSocketPort,
       obsWebSocketPassword: patch?.obsWebSocketPassword,
-      displayLayout: ['auto', 'landscape-5x2', 'portrait-3x4'].includes(patch?.displayLayout)
+      displayLayout: ['auto', 'landscape-5x2', 'portrait-3x4', 'portrait-3x3'].includes(patch?.displayLayout)
         ? patch.displayLayout
         : undefined
     };
     Object.keys(allowed).forEach((key) => allowed[key] === undefined && delete allowed[key]);
     const config = saveAppConfig(allowed);
     configureLoginItem(config.role);
+    syncDisplayPlayback(config.role);
     return config;
   });
   ipcMain.handle('app:restart', () => {
@@ -764,7 +789,7 @@ if (!gotLock) {
     registerIpc();
     app.on('web-contents-created', (_event, contents) => {
       contents.setWindowOpenHandler(() => ({ action: 'deny' }));
-      contents.backgroundThrottling = true;
+      contents.backgroundThrottling = loadAppConfig().role !== 'wall';
     });
 
     let config = loadAppConfig();
@@ -781,6 +806,10 @@ if (!gotLock) {
 }
 
 app.on('before-quit', () => {
+  if (displayPowerBlocker !== null) {
+    powerSaveBlocker.stop(displayPowerBlocker);
+    displayPowerBlocker = null;
+  }
   if (stopAgent) stopAgent();
 });
 
@@ -789,3 +818,4 @@ app.on('window-all-closed', () => {
   if (config.role === 'agent') return;
   if (process.platform !== 'darwin') app.quit();
 });
+

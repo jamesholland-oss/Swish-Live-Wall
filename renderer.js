@@ -13,6 +13,20 @@ let wallPollTimer = null;
 let controlPollTimer = null;
 let pendingRole = '';
 
+const DISPLAY_LAYOUTS = ['auto', 'landscape-5x2', 'portrait-3x4', 'portrait-3x3'];
+
+function daytimeStreams(streamList) {
+  // Keep the configured order and leave Smash available on other layouts.
+  return streamList.filter((stream) => !/\bsmash\b/i.test(stream.name || '')).slice(0, 9);
+}
+
+function streamsForDisplayLayout(streamList) {
+  return appConfig.displayLayout === 'portrait-3x3' &&
+    ['wall', 'control'].includes(appConfig.role)
+    ? daytimeStreams(streamList)
+    : streamList;
+}
+
 const MOBILE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
 const DESKTOP_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36';
 
@@ -508,9 +522,11 @@ function applyDisplayOnlyGrid(count) {
   const layout =
     profile === 'landscape-5x2'
       ? { columns: 5, rows: 2 }
-      : profile === 'portrait-3x4'
-        ? { columns: 3, rows: 4 }
-        : displayGridForCount(Math.max(1, count));
+      : profile === 'portrait-3x3'
+        ? { columns: 3, rows: 3 }
+        : profile === 'portrait-3x4'
+          ? { columns: 3, rows: 4 }
+          : displayGridForCount(Math.max(1, count));
 
   els.wallGrid.style.setProperty('--wall-columns', String(layout.columns));
   els.wallGrid.style.setProperty('--wall-rows', String(layout.rows));
@@ -1025,6 +1041,9 @@ function displayLayoutHint(layout) {
   if (layout === 'landscape-5x2') {
     return 'Landscape 16:9 profile: 5 columns × 2 rows. Best for standard horizontal TVs.';
   }
+  if (layout === 'portrait-3x3') {
+    return 'Office daytime: 3 columns × 3 rows on a vertical TV. Shows the first nine configured streams excluding Smash; other profiles keep Smash.';
+  }
   if (layout === 'portrait-3x4') {
     return 'Portrait 9:16 profile: 3 columns × 4 rows. Best for vertically mounted displays.';
   }
@@ -1032,7 +1051,7 @@ function displayLayoutHint(layout) {
 }
 
 function syncDisplaySettingsUi() {
-  const layout = ['auto', 'landscape-5x2', 'portrait-3x4'].includes(appConfig.displayLayout)
+  const layout = DISPLAY_LAYOUTS.includes(appConfig.displayLayout)
     ? appConfig.displayLayout
     : 'auto';
   els.displayLayoutSelect.value = layout;
@@ -1051,12 +1070,13 @@ function closeSettings() {
 
 async function saveDisplaySettings() {
   const displayLayout = els.displayLayoutSelect.value;
-  if (!['auto', 'landscape-5x2', 'portrait-3x4'].includes(displayLayout)) return;
+  if (!DISPLAY_LAYOUTS.includes(displayLayout)) return;
 
   appConfig = await window.swish.saveAppConfig({ displayLayout });
   syncDisplaySettingsUi();
 
   if (currentPage === 'wall') renderWall();
+  closeSettings();
 }
 
 function openRolePickerFromSettings() {
@@ -1137,9 +1157,7 @@ function bindEvents() {
     if (event.key === 'Enter') signIn();
   });
 
-  els.refreshAllBtn.addEventListener('click', () => {
-    activeWebviews().forEach((view) => view.reload());
-  });
+  els.refreshAllBtn.addEventListener('click', () => refreshDisplayedStreams());
 
   els.manageStreamsBtn.addEventListener('click', openStreamsManager);
   els.streamsCloseBtn.addEventListener('click', closeStreamsManager);
@@ -1181,6 +1199,8 @@ function bindEvents() {
   });
 
   document.addEventListener('visibilitychange', () => {
+    // The office TV is a continuously running viewer, not a control workstation.
+    if (appConfig.role === 'wall') return;
     if (document.hidden) activeWebviews().forEach(pauseView);
     else activeWebviews().forEach(resumeView);
   });
@@ -1210,3 +1230,4 @@ window.startSwishControl = () => bootstrap().catch((err) => {
   console.error(err);
   document.body.innerHTML = `<div class="fatal-error">Swish Control failed to start.<br>${escapeHtml(err.message)}</div>`;
 });
+

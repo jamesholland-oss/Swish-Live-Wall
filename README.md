@@ -80,3 +80,14 @@ Use **Edit Streams** inside the app. Stream configuration is stored in Electron'
 ## v1.3 scope
 
 This remains intentionally local. There is no database or central server yet. That makes it easier to test and integrate with other production software later without prematurely locking in an architecture.
+
+
+
+## Office portrait display (beta.36)
+
+1. On the Mac connected to the portrait-mounted TV, set the external display to the correct 90° or 270° orientation in macOS Displays settings and maximize/full-screen Swish Control on that display.
+2. Select the **Live Wall / Display Only** role.
+3. Open the gear icon and select **Portrait 3×3 — Office Daytime (9:16)**, then apply. The profile uses the first nine configured streams excluding streams named Smash. The saved list is unchanged; Auto or Landscape restores the normal selection.
+4. Press **Refresh Streams** to reconnect the displayed streams in a staggered sequence.
+
+Display Only keeps the computer display awake and avoids deliberately pausing streams when the app loses visibility. Fanatics viewer URLs retain `bypassstillwatching=true`; a low-frequency playback watchdog acknowledges recognizable continuation prompts and attempts recovery from detectable player stalls. Provider outages, ended shows, authentication and changes to provider player behavior can still interrupt playback. Leave TV-specific eco timers and auto-off disabled for continuous office viewing.

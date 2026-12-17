@@ -285,12 +285,29 @@ th { position: sticky; top: 0; z-index: 1; background: var(--panel); color: var(
 }
 
 .wall-mode .wall-toolbar {
+  display: flex;
+  height: 40px;
+  min-height: 40px;
+  padding: 4px 44px 4px 8px;
+  margin: 0;
+}
+.wall-mode .wall-toolbar .filters,
+.wall-mode #manageStreamsBtn {
   display: none;
+}
+.wall-mode .refresh-all-btn {
+  height: 30px;
+  padding: 0 12px;
+  font-size: 11px;
+}
+.refresh-all-btn:disabled {
+  opacity: .55;
+  cursor: wait;
 }
 
 .wall-mode .wall-grid {
   width: 100vw;
-  height: 100vh;
+  height: calc(100vh - 40px);
   min-height: 0;
   padding: 4px;
   gap: 4px;
@@ -380,7 +397,10 @@ th { position: sticky; top: 0; z-index: 1; background: var(--panel); color: var(
 }
 
 .wall-mode .filter-hidden {
-  display: block !important;
+  display: none !important;
+}
+.wall-mode .wall-grid[data-layout-profile="portrait-3x3"] .stream-name {
+  font-size: clamp(8px, 1vw, 14px);
 }
 
 
@@ -552,3 +572,4 @@ th { position: sticky; top: 0; z-index: 1; background: var(--panel); color: var(
   color: var(--muted);
   font-size: 10px;
 }
+
