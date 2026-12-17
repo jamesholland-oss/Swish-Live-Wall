@@ -818,6 +818,20 @@ function createLegacyStreamWebview(stream) {
 // room preview.
 createStreamWebview = createLegacyStreamWebview;
 
+// The three platform marks are bundled with the app, so their presence
+// does not depend on extra network calls or the third-party player DOM.
+const WALL_PLATFORM_MARKS = {
+  Whatnot: { file:'whatnot.svg', short:'WN', name:'Whatnot' },
+  Fanatics: { file:'fanatics.svg', short:'FN', name:'Fanatics Live' },
+  TikTok: { file:'tiktok.svg', short:'TT', name:'TikTok' }
+};
+
+function platformLogoHtml(stream) {
+  const mark = WALL_PLATFORM_MARKS[platformFor(stream)];
+  if (!mark) return '';
+  return `<span class="platform-brand" title="${mark.name}"><img class="platform-logo" src="assets/platforms/${mark.file}" alt="${mark.short}" /></span>`;
+}
+
 function buildLegacyWallTile(stream) {
   const status = statusForRoom(stream.roomId);
   const tile = document.createElement('section');
@@ -833,6 +847,7 @@ function buildLegacyWallTile(stream) {
   identity.className = 'stream-identity';
   identity.innerHTML = `
     <span class="status-dot ${escapeHtml(status.health)}"></span>
+    ${platformLogoHtml(stream)}
     <span class="stream-name">${escapeHtml(stream.name)}</span>
   `;
 

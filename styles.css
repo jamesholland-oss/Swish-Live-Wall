@@ -604,3 +604,40 @@ th { position: sticky; top: 0; z-index: 1; background: var(--panel); color: var(
 .office-slate-checkbox { display: flex !important; align-items: center; gap: 8px; color: var(--text); font-size: 11px; }
 .office-slate-checkbox input { width: auto; margin: 0; }
 #clearOfflineLogoBtn { justify-self: start; font-size: 10px; padding: 5px 8px; }
+
+
+/* Small, consistent platform identification in every Live Wall tile. */
+.stream-identity .platform-brand {
+  width: 19px;
+  height: 19px;
+  margin-right: 5px;
+  flex: 0 0 19px;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 4px;
+}
+.stream-identity .platform-logo {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  font-size: 7px;
+  font-weight: 800;
+  color: #fff;
+}
+.stream-tile[data-platform="TikTok"] .platform-brand {
+  background: white;
+  padding: 2px;
+}
+.stream-tile[data-platform="Fanatics"] .platform-brand {
+  padding: 1px;
+}
+@media (max-width: 900px) {
+  .wall-mode .stream-identity .platform-brand {
+    width: 16px;
+    height: 16px;
+    flex-basis: 16px;
+    margin-right: 3px;
+  }
+}

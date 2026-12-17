@@ -18,17 +18,46 @@ const DISPLAY_LAYOUTS = ['auto', 'landscape-5x2', 'portrait-3x4', 'portrait-3x3'
 function daytimeSlotOptions(streamList) {
   const poke = streamList.find(stream =>
     platformFor(stream) === 'Whatnot' && /\bpoke\b/i.test(stream.name || ''));
-  const smash = streamList.find(stream => /\bsmash\b/i.test(stream.name || ''));
+  const smash = streamList.find(stream =>
+    platformFor(stream) === 'Whatnot' && /\bsmash\b/i.test(stream.name || ''));
   return { poke, smash };
 }
 
+// Office portrait wall, ordered row-major to match the studio's reference.
+// Match platform + channel name first; stable original IDs cover renamed
+// channels. Only the shared lower-left slot is allowed to switch.
+const PORTRAIT_OFFICE_SLOTS = [
+  { platform:'Whatnot',  names:/\b(?:breaks|sb)\b/i, id:'stream-4' },
+  { platform:'Fanatics', names:/\b(?:breaks|sb|main)\b/i, id:'stream-1' },
+  { platform:'TikTok',   names:/\b(?:breaks|sb)\b/i, id:'stream-7' },
+  { platform:'Whatnot',  names:/\bhits\b/i, id:'stream-2' },
+  { platform:'Fanatics', names:/\bbats\b/i, id:'stream-3' },
+  { platform:'TikTok',   names:/\bgrails\b/i, id:'stream-6' },
+  { shared:true },
+  { platform:'TikTok',   names:/\brips\b/i, id:'stream-8' },
+  { platform:'TikTok',   names:/\bpoke\b/i, id:'stream-9' }
+];
+
 function daytimeStreams(streamList) {
   const { poke, smash } = daytimeSlotOptions(streamList);
-  if (!poke || !smash) return streamList.filter(stream => !/\bsmash\b/i.test(stream.name || '')).slice(0, 9);
-  const selected = appConfig.daytimeSlot === 'smash' ? smash : poke;
-  // Keep the same physical tile, using Poke's position for both channels.
-  return streamList.filter(stream => stream.id !== smash.id)
-    .map(stream => stream.id === poke.id ? selected : stream).slice(0, 9);
+  const selected = appConfig.daytimeSlot === 'smash' ? (smash || poke) : (poke || smash);
+  const excluded = selected === smash ? poke : smash;
+  const available = streamList.filter(stream => !excluded || stream.id !== excluded.id);
+  const used = new Set();
+  const planned = PORTRAIT_OFFICE_SLOTS.map(slot => {
+    const match = slot.shared ? selected : (
+      available.find(stream => !used.has(stream.id) && stream !== selected &&
+        platformFor(stream) === slot.platform && slot.names.test(stream.name || '')) ||
+      available.find(stream => !used.has(stream.id) && stream !== selected &&
+        platformFor(stream) === slot.platform && stream.id === slot.id)
+    );
+    if (match) used.add(match.id);
+    return match;
+  });
+  // For nonstandard/smaller stream lists, retain available channels rather
+  // than dropping them just because they do not match the office names.
+  const extra = available.filter(stream => !used.has(stream.id));
+  return planned.map(stream => stream || extra.shift()).filter(Boolean);
 }
 
 function syncDaytimeSlotButton() {
@@ -1085,7 +1114,7 @@ function displayLayoutHint(layout) {
     return 'Landscape 16:9 profile: 5 columns × 2 rows. Best for standard horizontal TVs.';
   }
   if (layout === 'portrait-3x3') {
-    return 'Office daytime: 3 columns × 3 rows on a vertical TV. Nine streams, with a dedicated Poke WN / Smash switch. Other profiles keep both channels.';
+    return 'Office daytime: 3 columns × 3 rows on a vertical TV. Studio reference order, with Poke WN / Smash in the bottom-left tile. Other profiles keep both channels.';
   }
   if (layout === 'portrait-3x4') {
     return 'Portrait 9:16 profile: 3 columns × 4 rows. Best for vertically mounted displays.';

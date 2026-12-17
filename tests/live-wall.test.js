@@ -6,6 +6,10 @@ const vm = require('node:vm');
 const nodes = new Map();
 const tiles = [];
 const styles = new Map();
+const visibleTiles = () => tiles.filter(tile => !tile.classList.contains('filter-hidden')).sort((a,b) => Number(a.style.order) - Number(b.style.order));
+const visibleIds = () => visibleTiles().map(tile => tile.dataset.streamId);
+const sharedSlot = () => visibleTiles()[6];
+const commonTiles = () => visibleTiles().filter(tile => !['5','10'].includes(tile.dataset.streamId));
 const timerQueue = [];
 function classes() {
   const values = new Set();
@@ -62,17 +66,17 @@ run(`
   renderWall();
 `);
 assert.equal(tiles.length, 9);
-assert.deepEqual(tiles.map(tile => tile.dataset.streamId), ['1','2','3','4','6','7','8','9','10']);
+assert.deepEqual(visibleIds(), ['4','1','7','2','3','6','10','8','9']);
 assert.equal(styles.get('--wall-columns'), '3');
 assert.equal(styles.get('--wall-rows'), '3');
-const first = tiles[0];
+const first = visibleTiles()[0];
 run("appConfig.displayLayout = 'landscape-5x2'; renderWall();");
 assert.equal(tiles.length, 10);
-assert.equal(tiles[4].dataset.streamId, '5');
-assert.equal(tiles[0], first);
+assert.deepEqual(visibleIds(), ['1','2','3','4','5','6','7','8','9','10']);
+assert.equal(visibleTiles()[3], first);
 run("appConfig.displayLayout = 'portrait-3x3'; renderWall(); refreshDisplayedStreams();");
 assert.equal(tiles.length, 9);
-assert.equal(tiles[0], first);
+assert.equal(visibleTiles()[0], first);
 for (const {fn} of timerQueue.sort((a,b)=>a.delay-b.delay)) fn();
 assert.equal(loads.length, 9);
 assert.equal(loads.filter(url => url.includes('fanatics.live')).length, 2);
@@ -82,14 +86,14 @@ run("appConfig.role = 'control'; renderWall();");
 assert.equal(tiles.length, 10);
 assert.equal(tiles.filter(tile => !tile.classList.contains('filter-hidden')).length, 9);
 run("appConfig.role = 'wall'; appConfig.daytimeSlot = 'poke'; renderWall();");
-const eight = tiles.slice(0,8);
+const eight = commonTiles();
 run("appConfig.daytimeSlot = 'smash'; renderWall();");
-assert.deepEqual(tiles.map(tile => tile.dataset.streamId), ['1','2','3','4','6','7','8','9','5']);
-assert.deepEqual(tiles.slice(0,8), eight);
+assert.deepEqual(visibleIds(), ['4','1','7','2','3','6','5','8','9']);
+assert.deepEqual(commonTiles(), eight);
 assert.equal(nodes.get('daytimeSlotBtn').textContent, '⇄ Show Poke WN');
 run("appConfig.daytimeSlot = 'poke'; renderWall();");
-assert.equal(tiles.at(-1).dataset.streamId, '10');
-assert.deepEqual(tiles.slice(0,8), eight);
+assert.equal(sharedSlot().dataset.streamId, '10');
+assert.deepEqual(commonTiles(), eight);
 context.testView = tiles[0].querySelector('webview');
 run(`
   const state = playbackState(testView);
@@ -161,10 +165,21 @@ assert.equal(run('officePlayerProbe(false)').explicitEnd,true);
 console.log('PASS: explicit provider labels, chat and hidden labels excluded, reconnect and inactivity prompts not classified as ended.');
 
 context.window.swish = { saveAppConfig: async patch => ({ role:'wall', displayLayout:'portrait-3x3', officeSlateEnabled:false, ...patch }) };
-const beforeSwap = tiles.slice(0,8);
+const beforeSwap = commonTiles();
 run('swapDaytimeSlot()').then(() => {
   assert.equal(run('appConfig.daytimeSlot'), 'smash');
-  assert.equal(tiles.at(-1).dataset.streamId, '5');
-  assert.deepEqual(tiles.slice(0,8), beforeSwap);
+  assert.equal(sharedSlot().dataset.streamId, '5');
+  assert.deepEqual(commonTiles(), beforeSwap);
   console.log('PASS: manual swap button persists selected slot.');
 }).catch(error => { console.error(error); process.exitCode = 1; });
+
+// Verify all official platform identification marks have offline package assets.
+for (const [platform,file,short] of [['Whatnot','whatnot.svg','WN'],['Fanatics','fanatics.svg','FN'],['TikTok','tiktok.svg','TT']]) {
+  context.logoFixture = {platform};
+  const html = run('platformLogoHtml(logoFixture)');
+  assert.ok(html.includes('assets/platforms/' + file) && html.includes('alt="' + short + '"'));
+  const artwork = fs.readFileSync('assets/platforms/' + file, 'utf8');
+  assert.ok(artwork.includes('<svg') && artwork.includes('<path') && !artwork.includes('<script'));
+}
+assert.ok(JSON.parse(fs.readFileSync('package.json','utf8')).build.files.includes('assets/platforms/**/*'));
+console.log('PASS: locally bundled Whatnot, Fanatics and TikTok marks, included in distribution.');

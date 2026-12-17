@@ -1,0 +1,96 @@
+name: Release beta.38 (Mac first)
+
+on:
+  push:
+    branches:
+      - v2-control-plane
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  mac:
+    if: github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'Release beta.38'
+    name: Build and publish Apple Silicon Mac DMG
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Compile native Vision helper
+        run: swiftc native/VisionOCR.swift -O -framework Vision -framework AVFoundation -framework CoreGraphics -o native/vision-ocr
+      - name: Validate
+        run: npm run check
+      - name: Build DMG only
+        run: npx --no-install electron-builder --mac dmg --arm64 --publish never
+      - name: Publish Mac installer immediately
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.0.0-beta.38
+          name: Swish Control v2.0.0-beta.38
+          target_commitish: ${{ github.sha }}
+          prerelease: true
+          fail_on_unmatched_files: true
+          body: |
+            Swish Control beta.38 — Office Wall layout.
+
+            - Portrait 3×3 matches the studio reference: WN / FN / TT Breaks, WN Hits / FN Bats / TT Grails, WN Poke or Smash / TT Rips / TT Poke.
+            - Locally bundled Whatnot, Fanatics and TikTok platform marks on the Live Wall.
+            - Mac-first release: Apple Silicon DMG publishes as soon as it builds; Windows assets follow.
+            - Retains beta.37 off-air slates, manual channel swap, landscape mode and Refresh Streams.
+          files: dist/*.dmg
+      - name: Save DMG if publication fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: swish-control-macos-beta38
+          path: dist/*.dmg
+          if-no-files-found: ignore
+          compression-level: 0
+
+  windows:
+    if: github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'Release beta.38'
+    name: Build Windows installer and portable
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Validate
+        run: npm run check
+      - name: Build Windows
+        run: npm run dist:win
+      - name: Upload Windows installers only
+        uses: actions/upload-artifact@v4
+        with:
+          name: swish-control-windows-beta38
+          path: dist/*.exe
+          if-no-files-found: error
+          compression-level: 0
+
+  publish_windows:
+    if: github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'Release beta.38'
+    name: Attach Windows assets to the published Mac release
+    needs: [mac, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: swish-control-windows-beta38
+          path: windows-release
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.0.0-beta.38
+          target_commitish: ${{ github.sha }}
+          prerelease: true
+          fail_on_unmatched_files: true
+          files: windows-release/*.exe

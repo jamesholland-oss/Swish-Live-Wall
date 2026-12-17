@@ -100,3 +100,20 @@ Display Only keeps the computer display awake and avoids deliberately pausing st
 - The wall periodically rechecks the configured public URLs and removes the slate after playback resumes. Different provider show URLs may need to be updated in the stream settings; the app cannot verify an ended show if the provider does not expose a recognizable status message.
 - To use official artwork, open Settings, choose a PNG/JPG/WebP under 2 MB under **Off-air logo**, then apply display settings. The default is a local SWISH text wordmark. The logo is saved on the display computer, not sent to any server.
 - Disable **Show Swish slate when streams end** in Settings to show the underlying provider pages at all times.
+
+
+## Studio reference layout (beta.38)
+
+Portrait 3×3 (row-major):
+
+| Left | Center | Right |
+| --- | --- | --- |
+| Whatnot Breaks | Fanatics Breaks | TikTok Breaks |
+| Whatnot Hits | Fanatics Bats | TikTok Grails |
+| Whatnot Poke / Smash | TikTok Rips | TikTok Poke |
+
+The manual switch stays in the bottom-left tile. Landscape, Auto and Portrait 3×4 retain their original configured stream order. Every Live Wall tile has a locally bundled platform mark; the stream itself is not modified.
+
+The beta.38 workflow publishes the arm64 Mac DMG as soon as its Mac job finishes, without waiting for Windows. Windows installer and portable assets attach to that release afterwards.
+
+Platform artwork sources: [Whatnot](https://github.com/homarr-labs/dashboard-icons/blob/main/svg/whatnot.svg), [TikTok](https://github.com/homarr-labs/dashboard-icons/blob/main/svg/tiktok.svg), [Fanatics](https://commons.wikimedia.org/wiki/File:Fanatics_company_logo.svg) (red flag mark from the published company logo). Marks identify the platforms displaying public streams; they do not imply endorsement.
