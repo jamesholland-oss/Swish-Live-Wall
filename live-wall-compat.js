@@ -202,7 +202,7 @@ const officePlaybackState = new WeakMap();
 
 function playbackState(view) {
   if (!officePlaybackState.has(view)) {
-    officePlaybackState.set(view, { failed: false, lastTime: null, stalled: 0, played: false, lastRefresh: 0, busy: false });
+    officePlaybackState.set(view, { failed: false, lastTime: null, stalled: 0, played: false, lastRefresh: 0, busy: false, offAir: false, endSamples: 0, liveSamples: 0, lastUrl: '', generation: 0 });
   }
   return officePlaybackState.get(view);
 }
@@ -216,6 +216,10 @@ function refreshWallStream(view, stream) {
   if (!view?.isConnected) return;
   const state = playbackState(view);
   state.lastRefresh = Date.now();
+  state.generation += 1;
+  state.endSamples = 0;
+  state.liveSamples = 0;
+  state.lastUrl = '';
   state.stalled = 0;
   state.lastTime = null;
   state.played = false;
@@ -248,17 +252,23 @@ function refreshDisplayedStreams() {
   }, targets.length * 400);
 }
 
-function officePlayerProbe(mayResume) {
+// Treat only explicit end-of-stream presentation as offline. Absence of a
+// video element, a stalled player, a login prompt, or a network error is NOT
+// evidence that the broadcast ended.
+function officePlayerProbe(mayResume, detectEnd = true) {
   const visible = (el) => {
     const r = el.getBoundingClientRect();
     const style = getComputedStyle(el);
-    return r.width > 2 && r.height > 2 && style.display !== 'none' &&
-      style.visibility !== 'hidden' && Number(style.opacity) > 0;
+    return r.width > 2 && r.height > 2 && r.right > 0 && r.bottom > 0 &&
+      r.left < innerWidth && r.top < innerHeight && style.display !== 'none' &&
+      style.visibility !== 'hidden' && Number(style.opacity) > 0 &&
+      !el.closest('[hidden],[aria-hidden="true"]');
   };
-  const isFanatics = location.hostname === 'fanatics.live' || location.hostname.endsWith('.fanatics.live');
+  const host = location.hostname.toLowerCase();
+  const isFanatics = host === 'fanatics.live' || host.endsWith('.fanatics.live');
+  const supportedProvider = isFanatics || host === 'whatnot.com' || host.endsWith('.whatnot.com') ||
+    host === 'tiktok.com' || host.endsWith('.tiktok.com');
   if (isFanatics) {
-    // Only acknowledge a specifically labelled playback-continuation prompt;
-    // never click generic "continue", purchase, sign-in or other buttons.
     const buttons = [...document.querySelectorAll('button,[role="button"]')];
     const confirm = buttons.find((button) => {
       if (!visible(button) || button.disabled || button.getAttribute('aria-disabled') === 'true') return false;
@@ -270,54 +280,194 @@ function officePlayerProbe(mayResume) {
     });
     if (confirm) confirm.click();
   }
+
+  let explicitEnd = false;
+  if (supportedProvider && detectEnd) {
+    // Restrict to recognizable, short player/status messages, not every
+    // occurrence of "offline" or "ended" in the page or live chat.
+    const exactEnd = /^(?:(?:(?:this |the )?(?:live broadcast|live stream|livestream|live|stream|broadcast|show|event) (?:has ended|has finished|is finished|is over|is offline|is currently offline|is not live|is no longer live|ended))|(?:(?:this |the )?(?:creator|seller|host|channel|user) (?:is not live|is currently offline|is currently not live))|(?:not currently live|no live stream right now|live has ended|show ended|stream ended|broadcast ended))[.!]?$/i;
+    const isEndLabel = (el, label) => {
+      if (!el || label.length > 100 || !exactEnd.test(label)) return false;
+      if (el.closest('[role="log"],[role="listitem"],[data-testid*="chat" i],[data-e2e*="chat" i],[class*="chat-message" i],[class*="comment" i]')) return false;
+      return visible(el);
+    };
+    const candidates = document.querySelectorAll('h1,h2,h3,h4,p,[role="heading"],[role="status"],[role="alert"],[role="dialog"],[data-testid*="ended" i],[data-testid*="offline" i],[data-e2e*="ended" i],[data-e2e*="offline" i],[class*="live-ended" i],[class*="stream-ended" i],[class*="liveEnded" i],[class*="offline" i]');
+    for (const el of candidates) {
+      const label = String(el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ');
+      if (isEndLabel(el, label)) { explicitEnd = true; break; }
+    }
+    // Some provider players use plain div/span labels rather than semantic
+    // headings. Check exact text nodes, without walking styles on every node.
+    if (!explicitEnd && document.body) {
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      let node, count = 0;
+      while ((node = walker.nextNode()) && ++count <= 6000) {
+        const label = String(node.nodeValue || '').trim().replace(/\s+/g, ' ');
+        if (isEndLabel(node.parentElement, label)) { explicitEnd = true; break; }
+      }
+    }
+  }
+
   const video = [...document.querySelectorAll('video')].filter((el) => visible(el) && el.videoWidth > 0)
     .sort((a, b) => b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight)[0];
-  if (!video) return null;
-  if (mayResume && video.paused && !video.ended && video.readyState >= 2) {
+  if (!video) return { explicitEnd, url: location.href, time: null, paused: true, ended: false };
+  if (!explicitEnd && mayResume && video.paused && !video.ended && video.readyState >= 2) {
     video.play().catch(() => {});
   }
-  return { time: video.currentTime, paused: video.paused, ended: video.ended };
+  return { explicitEnd, url: location.href, time: video.currentTime, paused: video.paused, ended: video.ended };
+}
+
+function redirectedToAnotherShow(stream, currentUrl) {
+  try {
+    const expected = new URL(configuredViewerUrl(stream));
+    const current = new URL(currentUrl);
+    const platform = platformFor(stream);
+    const pathPattern = platform === 'Fanatics' ? /^\/shows\/([^/]+)/i :
+      platform === 'Whatnot' ? /^\/live\/([^/]+)/i : null;
+    if (!pathPattern || expected.hostname.replace(/^www\./, '') !== current.hostname.replace(/^www\./, '')) return false;
+    const expectedId = expected.pathname.match(pathPattern)?.[1];
+    const currentId = current.pathname.match(pathPattern)?.[1];
+    return Boolean(expectedId && currentId && expectedId !== currentId);
+  } catch (_) { return false; }
+}
+
+function updateOfficePlaybackState(state, sample, stream) {
+  if (!sample) {
+    state.endSamples = 0;
+    state.liveSamples = 0;
+    state.lastTime = null;
+    state.stalled = 0;
+    state.played = false;
+    return;
+  }
+  const redirected = redirectedToAnotherShow(stream, sample.url);
+  const validVideo = Number.isFinite(sample.time) && !sample.ended;
+  const samePage = !state.lastUrl || sample.url === state.lastUrl;
+  const advancing = validVideo && samePage && state.lastTime !== null &&
+    sample.time > state.lastTime + 0.1 && !sample.paused;
+  state.lastUrl = sample.url || '';
+  state.lastTime = validVideo ? sample.time : null;
+
+  // Two consecutive, explicit signals are needed. A moving video on the
+  // configured page takes precedence over a possible stale end message.
+  if (sample.explicitEnd === true && !advancing && !redirected) {
+    state.endSamples += 1;
+    state.liveSamples = 0;
+    state.played = false;
+    state.stalled = 0;
+    if (state.endSamples >= 2 && !state.offAir) {
+      state.offAir = true;
+      state.lastRefresh = Date.now();
+    }
+    return;
+  }
+  state.endSamples = 0;
+  if (state.offAir) {
+    state.liveSamples = advancing && !redirected ? state.liveSamples + 1 : 0;
+    if (state.liveSamples >= 2) {
+      state.offAir = false;
+      state.liveSamples = 0;
+      state.played = true;
+    }
+  }
+  if (!validVideo) {
+    state.played = false;
+    state.stalled = 0;
+    return;
+  }
+  if (advancing) state.played = true;
+  state.stalled = state.played && !advancing ? state.stalled + 1 : 0;
+}
+
+function renderSlateBrand(container) {
+  const logo = String(appConfig.offlineLogoData || '');
+  const logoKey = logo || 'wordmark';
+  if (container.swishLogoKey === logoKey) return;
+  container.swishLogoKey = logoKey;
+  container.replaceChildren();
+  const brand = document.createElement(logo ? 'img' : 'div');
+  brand.className = logo ? 'office-slate-logo' : 'office-slate-wordmark';
+  if (logo) {
+    brand.src = logo;
+    brand.alt = 'Swish';
+    brand.addEventListener('error', () => {
+      const fallback = document.createElement('div');
+      fallback.className = 'office-slate-wordmark';
+      fallback.textContent = 'SWISH';
+      if (brand.parentNode === container) brand.replaceWith(fallback);
+    });
+  } else brand.textContent = 'SWISH';
+  container.append(brand);
+}
+
+function syncOfficeSlates() {
+  const enabled = appConfig.role === 'wall' && appConfig.officeSlateEnabled !== false;
+  const tiles = [...els.wallGrid.querySelectorAll('.stream-tile:not(.filter-hidden)')];
+  let offAirCount = 0;
+  tiles.forEach(tile => {
+    const view = tile.querySelector('webview');
+    const offAir = Boolean(enabled && view && playbackState(view).offAir);
+    const previous = tile.classList.contains('office-off-air');
+    tile.classList.toggle('office-off-air', offAir);
+    let slate = tile.querySelector('.office-off-air-slate');
+    if (offAir) {
+      offAirCount++;
+      if (!slate) {
+        slate = document.createElement('div');
+        slate.className = 'office-off-air-slate';
+        slate.setAttribute('aria-label', 'Stream off air');
+        tile.querySelector('.phone-stage')?.append(slate);
+      }
+      renderSlateBrand(slate);
+      // Do not let an unrelated autoplaying show become audible under the slate.
+      if (!previous) applyStreamAudioState(view, true);
+    } else {
+      slate?.remove();
+      if (previous) applyStreamAudioState(view, streamMuted(tile.dataset.streamId));
+    }
+  });
+  const allOffAir = enabled && tiles.length > 0 && offAirCount === tiles.length;
+  els.wallIdleSlate.classList.toggle('hidden', !allOffAir);
+  if (allOffAir) renderSlateBrand(els.wallIdleSlate);
 }
 
 async function checkOfficePlayback(view, stream) {
   if (!view?.isConnected || appConfig.role !== 'wall') return;
   const state = playbackState(view);
+  if (appConfig.officeSlateEnabled === false) {
+    state.offAir = false;
+    state.endSamples = 0;
+    state.liveSamples = 0;
+  }
   if (state.busy) return;
   const mayRefresh = () => Date.now() - state.lastRefresh >= 120000;
   if (state.failed) {
     if (mayRefresh()) refreshWallStream(view, stream);
     return;
   }
+  const generation = state.generation;
   state.busy = true;
   try {
     if (view.isLoading()) return;
     const sample = await view.executeJavaScript(
-      '(' + officePlayerProbe.toString() + ')(' + JSON.stringify(state.played) + ')'
+      '(' + officePlayerProbe.toString() + ')(' + JSON.stringify(state.played) + ',' + JSON.stringify(appConfig.officeSlateEnabled !== false) + ')'
     );
-    if (appConfig.role !== 'wall' || !view.isConnected) return;
-    if (!sample || sample.ended || !Number.isFinite(sample.time)) {
-      state.lastTime = null;
-      state.stalled = 0;
-      state.played = false;
-      return;
-    }
-    const advancing = state.lastTime !== null && Math.abs(sample.time - state.lastTime) > 0.1;
-    if (advancing && !sample.paused) state.played = true;
-    state.stalled = state.played && !advancing ? state.stalled + 1 : 0;
-    state.lastTime = sample.time;
-    // Three consecutive 20-second samples without progress on a previously
-    // playing video trigger a single reconnect, with a two-minute cooldown.
-    if (state.stalled >= 3 && mayRefresh()) refreshWallStream(view, stream);
+    if (appConfig.role !== 'wall' || !view.isConnected || generation !== state.generation) return;
+    updateOfficePlaybackState(state, sample, stream);
+    syncOfficeSlates();
+    // An offline tile is still checked periodically so it can recover without
+    // an agent. Network stalls are handled separately and never mark offline.
+    if ((state.offAir || state.stalled >= 3) && mayRefresh()) refreshWallStream(view, stream);
   } catch (_) {
-    // A navigating or not-yet-ready guest is normal; do not spin on it.
+    // A navigating or not-yet-ready guest is normal; do not invent off-air status.
   } finally { state.busy = false; }
 }
 
 setInterval(() => {
   if (appConfig.role !== 'wall') return;
-  els.wallGrid.querySelectorAll('.stream-tile:not(.filter-hidden)').forEach((tile) => {
+  els.wallGrid.querySelectorAll('.stream-tile:not(.filter-hidden)').forEach((tile, index) => {
     const stream = streams.find((candidate) => candidate.id === tile.dataset.streamId);
-    if (stream) checkOfficePlayback(tile.querySelector('webview'), stream);
+    if (stream) setTimeout(() => checkOfficePlayback(tile.querySelector('webview'), stream), index * 400);
   });
 }, 20000);
 
@@ -767,12 +917,13 @@ function tileMatchesActiveFilter(tile) {
 
 function applyWallFilterWithoutReload() {
   let visibleCount = 0;
-  const displayIds = new Set(streamsForDisplayLayout(streams).map((stream) => stream.id));
+  const displayIds = new Map(streamsForDisplayLayout(streams).map((stream, index) => [stream.id, index]));
 
   els.wallGrid.querySelectorAll('.stream-tile').forEach((tile) => {
     const visible = displayIds.has(tile.dataset.streamId) &&
       (appConfig.role === 'wall' || tileMatchesActiveFilter(tile));
     tile.classList.toggle('filter-hidden', !visible);
+    if (tile.style) tile.style.order = visible ? String(displayIds.get(tile.dataset.streamId)) : '';
     if (visible) visibleCount += 1;
   });
 
@@ -849,6 +1000,8 @@ renderWall = function renderWallCompat() {
 
   syncWallRoomBindings();
   applyWallFilterWithoutReload();
+  syncDaytimeSlotButton();
+  syncOfficeSlates();
   updateWallStatusDecorations();
 };
 

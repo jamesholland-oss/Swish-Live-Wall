@@ -573,3 +573,34 @@ th { position: sticky; top: 0; z-index: 1; background: var(--panel); color: var(
   font-size: 10px;
 }
 
+
+/* Office portrait channel swap and agent-independent off-air slates. */
+.daytime-slot-btn { white-space: nowrap; }
+.wall-mode .daytime-slot-btn { height: 30px; padding: 0 10px; font-size: 11px; }
+.wall-mode #wallPage { position: relative; }
+.office-off-air-slate,
+.office-wall-idle {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background: #07090d;
+  pointer-events: none;
+}
+.office-off-air-slate { inset: 0; z-index: 15; }
+.office-wall-idle { inset: 40px 0 0; z-index: 20; }
+.office-slate-logo { display: block; width: 72%; max-width: 500px; max-height: 44%; object-fit: contain; }
+.office-wall-idle .office-slate-logo { width: 48%; max-width: 680px; }
+.office-slate-wordmark {
+  font-family: "Michroma", "Inter", sans-serif;
+  font-weight: 800;
+  font-size: clamp(12px, 2vw, 30px);
+  letter-spacing: .13em;
+  color: #fff;
+  text-align: center;
+}
+.office-wall-idle .office-slate-wordmark { font-size: clamp(30px, 7vw, 105px); }
+.office-slate-settings { margin-top: 12px; display: grid; gap: 8px; }
+.office-slate-checkbox { display: flex !important; align-items: center; gap: 8px; color: var(--text); font-size: 11px; }
+.office-slate-checkbox input { width: auto; margin: 0; }
+#clearOfflineLogoBtn { justify-self: start; font-size: 10px; padding: 5px 8px; }

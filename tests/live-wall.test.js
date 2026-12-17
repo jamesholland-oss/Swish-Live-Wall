@@ -11,6 +11,13 @@ function classes() {
   const values = new Set();
   return { toggle(name, on) { if (on) values.add(name); else values.delete(name); }, contains: name => values.has(name), add: name => values.add(name), remove: name => values.delete(name) };
 }
+function makeElement() {
+  return { classList: classes(), children: [], style: {}, setAttribute() {}, addEventListener() {},
+    append(child) { child.parentNode = this; this.children.push(child); },
+    replaceChildren() { this.children = []; },
+    remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this); }
+  };
+}
 const grid = {
   dataset: {},
   style: { setProperty: (key, value) => styles.set(key, value), removeProperty: key => styles.delete(key) },
@@ -26,7 +33,7 @@ nodes.set('wallGrid', grid);
 const context = vm.createContext({
   URL, console, setInterval: () => 0, clearInterval() {}, clearTimeout() {},
   setTimeout(fn, delay) { timerQueue.push({fn, delay}); },
-  document: { getElementById(id) { if (!nodes.has(id)) nodes.set(id, { classList: classes() }); return nodes.get(id); }, body: { classList: classes() } },
+  document: { createElement: makeElement, getElementById(id) { if (!nodes.has(id)) nodes.set(id, makeElement()); return nodes.get(id); }, body: { classList: classes() } },
   window: {},
 });
 const run = source => vm.runInContext(source, context);
@@ -35,13 +42,14 @@ run(fs.readFileSync('live-wall-compat.js', 'utf8'));
 const names = ['Breaks FN','Hits WN','Bats','Breaks WN','Smash WN','Grails','Breaks TT','Rips','Poke','Poke WN'];
 context.streamFixtures = names.map((name, i) => ({
   id: String(i + 1), name: 'Swish ' + name,
-  platform: i === 0 || i === 2 ? 'Fanatics' : 'Whatnot',
+  platform: i === 0 || i === 2 ? 'Fanatics' : i >= 5 && i <= 8 ? 'TikTok' : 'Whatnot',
   url: i === 0 || i === 2 ? 'https://www.fanatics.live/shows/' + i + '?other=1' : 'https://www.whatnot.com/live/' + i,
 }));
 const loads = [];
 context.makeTile = stream => {
-  const view = { isConnected: true, loadURL: async url => loads.push(url) };
-  const tile = { dataset: { streamId: stream.id }, classList: classes(), querySelector: selector => selector === 'webview' ? view : null,
+  const view = { isConnected: true, loadURL: async url => loads.push(url), setAudioMuted() {}, executeJavaScript: async () => null };
+  const stage = makeElement();
+  const tile = { dataset: { streamId: stream.id }, style: {}, classList: classes(), querySelector: selector => selector === 'webview' ? view : selector === '.phone-stage' ? stage : selector === '.office-off-air-slate' ? stage.children.find(c => c.className === 'office-off-air-slate') : null,
     remove() { view.isConnected = false; tiles.splice(tiles.indexOf(tile), 1); } };
   return tile;
 };
@@ -73,4 +81,90 @@ assert.equal(nodes.get('refreshAllBtn').disabled, false);
 run("appConfig.role = 'control'; renderWall();");
 assert.equal(tiles.length, 10);
 assert.equal(tiles.filter(tile => !tile.classList.contains('filter-hidden')).length, 9);
-console.log('PASS: portrait profile, correct daytime order, refresh targets, Fanatics parameter, existing sessions retained, control room streams retained.');
+run("appConfig.role = 'wall'; appConfig.daytimeSlot = 'poke'; renderWall();");
+const eight = tiles.slice(0,8);
+run("appConfig.daytimeSlot = 'smash'; renderWall();");
+assert.deepEqual(tiles.map(tile => tile.dataset.streamId), ['1','2','3','4','6','7','8','9','5']);
+assert.deepEqual(tiles.slice(0,8), eight);
+assert.equal(nodes.get('daytimeSlotBtn').textContent, '⇄ Show Poke WN');
+run("appConfig.daytimeSlot = 'poke'; renderWall();");
+assert.equal(tiles.at(-1).dataset.streamId, '10');
+assert.deepEqual(tiles.slice(0,8), eight);
+context.testView = tiles[0].querySelector('webview');
+run(`
+  const state = playbackState(testView);
+  const stream = streams[0];
+  const end = {explicitEnd:true,url:stream.url,time:null,ended:false,paused:true};
+  const buffering = {explicitEnd:false,url:stream.url,time:null,ended:false,paused:true};
+  updateOfficePlaybackState(state, buffering, stream);
+  updateOfficePlaybackState(state, buffering, stream);
+  if (state.offAir) throw Error('buffering became offline');
+  updateOfficePlaybackState(state, end, stream);
+  if (state.offAir) throw Error('one end signal became offline');
+  updateOfficePlaybackState(state, end, stream);
+  if (!state.offAir) throw Error('two end signals did not become offline');
+  syncOfficeSlates();
+`);
+assert.ok(tiles[0].classList.contains('office-off-air'));
+assert.ok(tiles[0].querySelector('.office-off-air-slate'));
+assert.ok(nodes.get('wallIdleSlate').classList.contains('hidden'));
+run(`
+  for (const tile of els.wallGrid.querySelectorAll('.stream-tile')) playbackState(tile.querySelector('webview')).offAir = true;
+  syncOfficeSlates();
+`);
+assert.ok(!nodes.get('wallIdleSlate').classList.contains('hidden'));
+run(`
+  updateOfficePlaybackState(state, {...buffering, time:1, paused:false}, stream);
+  updateOfficePlaybackState(state, {...buffering, time:2, paused:false}, stream);
+  updateOfficePlaybackState(state, {...buffering, time:3, paused:false}, stream);
+  syncOfficeSlates();
+`);
+assert.ok(!tiles[0].classList.contains('office-off-air'));
+assert.ok(nodes.get('wallIdleSlate').classList.contains('hidden'));
+run("appConfig.officeSlateEnabled = false; syncOfficeSlates();");
+assert.ok(tiles.every(tile => !tile.classList.contains('office-off-air')));
+assert.ok(nodes.get('wallIdleSlate').classList.contains('hidden'));
+console.log('PASS: portrait layout/refresh, Poke–Smash swap in same slot with eight sessions preserved, repeated end confirmation, buffering does not count as offline, tile and full-wall slate, recovery, disable option.');
+
+// Probe recognizable UI text without requesting or depending on a live site.
+const viewUrl = context.streamFixtures[0].url;
+function labelNode(text, { hidden = false, chat = false } = {}) {
+  return { innerText: text, textContent: text,
+    getBoundingClientRect: () => ({ width:100,height:20,right:100,bottom:20,left:0,top:0 }),
+    closest(selector) { return (hidden && selector.includes('aria-hidden')) || (chat && selector.includes('chat')) ? {} : null; },
+    style: { display:'block',visibility:'visible',opacity:'1' }
+  };
+}
+context.location = new URL(viewUrl);
+context.innerWidth = 300;
+context.innerHeight = 600;
+context.getComputedStyle = node => node.style;
+context.NodeFilter = { SHOW_TEXT: 4 };
+context.document.createTreeWalker = () => {
+  const textNodes = [...(context.textNodes || [])];
+  return { nextNode: () => textNodes.shift() || null };
+};
+context.document.querySelectorAll = selector => selector.startsWith('button') || selector === 'video' ? [] : context.labels;
+context.labels = [labelNode('This show has ended')];
+assert.equal(run('officePlayerProbe(false)').explicitEnd,true);
+context.labels = [labelNode('The show has ended', {chat:true}), labelNode('This show has ended', {hidden:true}), labelNode('Reconnecting…'),labelNode('Are you still watching?')];
+assert.equal(run('officePlayerProbe(false)').explicitEnd,false);
+context.location = new URL('https://www.tiktok.com/@swishpoke/live');
+context.labels = [labelNode('LIVE has ended')];
+assert.equal(run('officePlayerProbe(false)').explicitEnd,true);
+context.location = new URL('https://www.whatnot.com/live/1');
+context.labels = [labelNode('This seller is not live')];
+assert.equal(run('officePlayerProbe(false)').explicitEnd,true);
+context.labels = [];
+context.textNodes = [{nodeValue:'This show has ended',parentElement:labelNode('This show has ended')}];
+assert.equal(run('officePlayerProbe(false)').explicitEnd,true);
+console.log('PASS: explicit provider labels, chat and hidden labels excluded, reconnect and inactivity prompts not classified as ended.');
+
+context.window.swish = { saveAppConfig: async patch => ({ role:'wall', displayLayout:'portrait-3x3', officeSlateEnabled:false, ...patch }) };
+const beforeSwap = tiles.slice(0,8);
+run('swapDaytimeSlot()').then(() => {
+  assert.equal(run('appConfig.daytimeSlot'), 'smash');
+  assert.equal(tiles.at(-1).dataset.streamId, '5');
+  assert.deepEqual(tiles.slice(0,8), beforeSwap);
+  console.log('PASS: manual swap button persists selected slot.');
+}).catch(error => { console.error(error); process.exitCode = 1; });

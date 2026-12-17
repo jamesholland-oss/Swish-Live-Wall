@@ -40,7 +40,10 @@ const DEFAULT_APP_CONFIG = {
   obsWebSocketHost: '127.0.0.1',
   obsWebSocketPort: 4455,
   obsWebSocketPassword: '',
-  displayLayout: 'auto'
+  displayLayout: 'auto',
+  daytimeSlot: 'poke',
+  officeSlateEnabled: true,
+  offlineLogoData: ''
 };
 
 let mainWindow = null;
@@ -754,7 +757,13 @@ function registerIpc() {
       obsWebSocketPassword: patch?.obsWebSocketPassword,
       displayLayout: ['auto', 'landscape-5x2', 'portrait-3x4', 'portrait-3x3'].includes(patch?.displayLayout)
         ? patch.displayLayout
-        : undefined
+        : undefined,
+      daytimeSlot: ['poke','smash'].includes(patch?.daytimeSlot) ? patch.daytimeSlot : undefined,
+      officeSlateEnabled: typeof patch?.officeSlateEnabled === 'boolean' ? patch.officeSlateEnabled : undefined,
+      offlineLogoData: typeof patch?.offlineLogoData === 'string' &&
+        patch.offlineLogoData.length <= 2800000 &&
+        (patch.offlineLogoData === '' || /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(patch.offlineLogoData))
+        ? patch.offlineLogoData : undefined
     };
     Object.keys(allowed).forEach((key) => allowed[key] === undefined && delete allowed[key]);
     const config = saveAppConfig(allowed);

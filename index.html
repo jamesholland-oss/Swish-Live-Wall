@@ -39,10 +39,12 @@
       <div class="wall-toolbar">
         <div id="platformFilters" class="filters"></div>
         <div class="toolbar-spacer"></div>
+        <button id="daytimeSlotBtn" class="ghost daytime-slot-btn hidden" title="Swap the office channel">⇄ Show Smash</button>
         <button id="refreshAllBtn" class="ghost refresh-all-btn" title="Refresh all displayed streams">↻ Refresh Streams</button>
         <button id="manageStreamsBtn" class="ghost">Streams</button>
       </div>
       <div id="wallGrid" class="wall-grid"></div>
+      <div id="wallIdleSlate" class="office-wall-idle hidden" aria-label="All displayed streams are off air"></div>
     </section>
 
     <section id="roomsPage" class="page hidden">
@@ -126,8 +128,14 @@
             </select>
           </label>
           <div id="displayLayoutHint" class="settings-hint">Automatically adapts the grid to the number of streams.</div>
+          <div class="office-slate-settings">
+            <label class="office-slate-checkbox"><input id="officeSlateEnabled" type="checkbox" checked /> Show Swish slate when streams end (Display Only)</label>
+            <label class="settings-field"><span>Off-air logo</span><input id="offlineLogoInput" type="file" accept="image/png,image/jpeg,image/webp" /></label>
+            <div id="offlineLogoStatus" class="settings-hint">Using the SWISH wordmark</div>
+            <button id="clearOfflineLogoBtn" class="ghost hidden" type="button">Use default wordmark</button>
+          </div>
           <div class="settings-actions">
-            <button id="saveDisplaySettingsBtn" class="primary">Apply Display Layout</button>
+            <button id="saveDisplaySettingsBtn" class="primary">Apply Display Settings</button>
           </div>
         </div>
 

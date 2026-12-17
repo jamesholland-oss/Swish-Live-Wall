@@ -15,9 +15,46 @@ let pendingRole = '';
 
 const DISPLAY_LAYOUTS = ['auto', 'landscape-5x2', 'portrait-3x4', 'portrait-3x3'];
 
+function daytimeSlotOptions(streamList) {
+  const poke = streamList.find(stream =>
+    platformFor(stream) === 'Whatnot' && /\bpoke\b/i.test(stream.name || ''));
+  const smash = streamList.find(stream => /\bsmash\b/i.test(stream.name || ''));
+  return { poke, smash };
+}
+
 function daytimeStreams(streamList) {
-  // Keep the configured order and leave Smash available on other layouts.
-  return streamList.filter((stream) => !/\bsmash\b/i.test(stream.name || '')).slice(0, 9);
+  const { poke, smash } = daytimeSlotOptions(streamList);
+  if (!poke || !smash) return streamList.filter(stream => !/\bsmash\b/i.test(stream.name || '')).slice(0, 9);
+  const selected = appConfig.daytimeSlot === 'smash' ? smash : poke;
+  // Keep the same physical tile, using Poke's position for both channels.
+  return streamList.filter(stream => stream.id !== smash.id)
+    .map(stream => stream.id === poke.id ? selected : stream).slice(0, 9);
+}
+
+function syncDaytimeSlotButton() {
+  const button = els.daytimeSlotBtn;
+  const { poke, smash } = daytimeSlotOptions(streams);
+  const visible = appConfig.displayLayout === 'portrait-3x3' &&
+    ['wall', 'control'].includes(appConfig.role) && poke && smash;
+  button.classList.toggle('hidden', !visible);
+  button.textContent = appConfig.daytimeSlot === 'smash' ? '⇄ Show Poke WN' : '⇄ Show Smash';
+  button.title = 'Swap the Poke WN / Smash tile without reconnecting other streams';
+}
+
+async function swapDaytimeSlot() {
+  if (appConfig.displayLayout !== 'portrait-3x3' || els.daytimeSlotBtn.disabled) return;
+  const { poke, smash } = daytimeSlotOptions(streams);
+  if (!poke || !smash) return;
+  els.daytimeSlotBtn.disabled = true;
+  try {
+    appConfig = await window.swish.saveAppConfig({ daytimeSlot: appConfig.daytimeSlot === 'smash' ? 'poke' : 'smash' });
+    renderWall();
+  } catch (error) {
+    console.error(error);
+    els.daytimeSlotBtn.title = 'Could not save the channel selection. Try again.';
+  } finally {
+    els.daytimeSlotBtn.disabled = false;
+  }
 }
 
 function streamsForDisplayLayout(streamList) {
@@ -49,6 +86,12 @@ const els = {
   platformFilters: $('platformFilters'),
   wallGrid: $('wallGrid'),
   refreshAllBtn: $('refreshAllBtn'),
+  daytimeSlotBtn: $('daytimeSlotBtn'),
+  wallIdleSlate: $('wallIdleSlate'),
+  officeSlateEnabled: $('officeSlateEnabled'),
+  offlineLogoInput: $('offlineLogoInput'),
+  offlineLogoStatus: $('offlineLogoStatus'),
+  clearOfflineLogoBtn: $('clearOfflineLogoBtn'),
   manageStreamsBtn: $('manageStreamsBtn'),
   roomsList: $('roomsList'),
   roomDetail: $('roomDetail'),
@@ -1042,7 +1085,7 @@ function displayLayoutHint(layout) {
     return 'Landscape 16:9 profile: 5 columns × 2 rows. Best for standard horizontal TVs.';
   }
   if (layout === 'portrait-3x3') {
-    return 'Office daytime: 3 columns × 3 rows on a vertical TV. Shows the first nine configured streams excluding Smash; other profiles keep Smash.';
+    return 'Office daytime: 3 columns × 3 rows on a vertical TV. Nine streams, with a dedicated Poke WN / Smash switch. Other profiles keep both channels.';
   }
   if (layout === 'portrait-3x4') {
     return 'Portrait 9:16 profile: 3 columns × 4 rows. Best for vertically mounted displays.';
@@ -1050,12 +1093,54 @@ function displayLayoutHint(layout) {
   return 'Auto adapts the grid to the number of streams on this display.';
 }
 
+let pendingOfflineLogo = '';
+let logoReadGeneration = 0;
+
 function syncDisplaySettingsUi() {
   const layout = DISPLAY_LAYOUTS.includes(appConfig.displayLayout)
     ? appConfig.displayLayout
     : 'auto';
   els.displayLayoutSelect.value = layout;
   els.displayLayoutHint.textContent = displayLayoutHint(layout);
+  logoReadGeneration++;
+  els.saveDisplaySettingsBtn.disabled = false;
+  pendingOfflineLogo = appConfig.offlineLogoData || '';
+  els.officeSlateEnabled.checked = appConfig.officeSlateEnabled !== false;
+  els.offlineLogoInput.value = '';
+  els.offlineLogoStatus.textContent = pendingOfflineLogo ? 'Custom logo saved' : 'Using the SWISH wordmark';
+  els.clearOfflineLogoBtn.classList.toggle('hidden', !pendingOfflineLogo);
+}
+
+async function chooseOfflineLogo() {
+  const generation = ++logoReadGeneration;
+  const file = els.offlineLogoInput.files?.[0];
+  if (!file) return;
+  if (!['image/png','image/jpeg','image/webp'].includes(file.type) || file.size > 2 * 1024 * 1024) {
+    els.offlineLogoStatus.textContent = 'Choose a PNG, JPG or WebP under 2 MB.';
+    els.offlineLogoInput.value = '';
+    return;
+  }
+  els.offlineLogoStatus.textContent = 'Reading logo…';
+  els.saveDisplaySettingsBtn.disabled = true;
+  try {
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+    const preview = new Image();
+    preview.src = dataUrl;
+    await preview.decode();
+    if (generation !== logoReadGeneration) return;
+    pendingOfflineLogo = dataUrl;
+    els.offlineLogoStatus.textContent = 'Logo selected — apply display settings to save.';
+    els.clearOfflineLogoBtn.classList.remove('hidden');
+  } catch (_) {
+    if (generation === logoReadGeneration) els.offlineLogoStatus.textContent = 'Unable to read this image. Choose another file.';
+  } finally {
+    if (generation === logoReadGeneration) els.saveDisplaySettingsBtn.disabled = false;
+  }
 }
 
 function openSettings() {
@@ -1072,7 +1157,11 @@ async function saveDisplaySettings() {
   const displayLayout = els.displayLayoutSelect.value;
   if (!DISPLAY_LAYOUTS.includes(displayLayout)) return;
 
-  appConfig = await window.swish.saveAppConfig({ displayLayout });
+  appConfig = await window.swish.saveAppConfig({
+    displayLayout,
+    officeSlateEnabled: els.officeSlateEnabled.checked,
+    offlineLogoData: pendingOfflineLogo
+  });
   syncDisplaySettingsUi();
 
   if (currentPage === 'wall') renderWall();
@@ -1158,6 +1247,16 @@ function bindEvents() {
   });
 
   els.refreshAllBtn.addEventListener('click', () => refreshDisplayedStreams());
+  els.daytimeSlotBtn.addEventListener('click', swapDaytimeSlot);
+  els.offlineLogoInput.addEventListener('change', chooseOfflineLogo);
+  els.clearOfflineLogoBtn.addEventListener('click', () => {
+    logoReadGeneration++;
+    els.saveDisplaySettingsBtn.disabled = false;
+    pendingOfflineLogo = '';
+    els.offlineLogoInput.value = '';
+    els.offlineLogoStatus.textContent = 'Using the SWISH wordmark — apply to save.';
+    els.clearOfflineLogoBtn.classList.add('hidden');
+  });
 
   els.manageStreamsBtn.addEventListener('click', openStreamsManager);
   els.streamsCloseBtn.addEventListener('click', closeStreamsManager);

@@ -91,3 +91,12 @@ This remains intentionally local. There is no database or central server yet. Th
 4. Press **Refresh Streams** to reconnect the displayed streams in a staggered sequence.
 
 Display Only keeps the computer display awake and avoids deliberately pausing streams when the app loses visibility. Fanatics viewer URLs retain `bypassstillwatching=true`; a low-frequency playback watchdog acknowledges recognizable continuation prompts and attempts recovery from detectable player stalls. Provider outages, ended shows, authentication and changes to provider player behavior can still interrupt playback. Leave TV-specific eco timers and auto-off disabled for continuous office viewing.
+
+
+## Office slate and channel swap (beta.37)
+
+- In the Portrait 3×3 profile, click **Show Smash** or **Show Poke WN** in the top toolbar. They occupy the same ninth tile; the other eight webviews are retained. The choice is saved for this device.
+- Display Only monitors the public viewer pages independently of the room agents. Two consecutive recognizable end-of-stream messages turn a tile into the Swish slate. Buffering and load failures are not treated as offline. A full-wall slate appears only when every displayed stream is confirmed off air.
+- The wall periodically rechecks the configured public URLs and removes the slate after playback resumes. Different provider show URLs may need to be updated in the stream settings; the app cannot verify an ended show if the provider does not expose a recognizable status message.
+- To use official artwork, open Settings, choose a PNG/JPG/WebP under 2 MB under **Off-air logo**, then apply display settings. The default is a local SWISH text wordmark. The logo is saved on the display computer, not sent to any server.
+- Disable **Show Swish slate when streams end** in Settings to show the underlying provider pages at all times.
