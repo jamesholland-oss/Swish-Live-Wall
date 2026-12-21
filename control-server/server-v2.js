@@ -4,9 +4,11 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { createGoogleWorkspaceAuth } = require('./google-auth');
+const { createOperations } = require('./operations');
+const { servePortal } = require('./portal-server');
 
 const PORT = Number(process.env.PORT || 8787);
-const SERVER_VERSION = '2.0.0-beta.39';
+const SERVER_VERSION = '2.0.0-beta.39.dev.1';
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 const ENROLLMENT_KEY = String(process.env.AGENT_ENROLLMENT_KEY || '');
@@ -771,6 +773,10 @@ function currentConditions(agent, at = Date.now()) {
     }
   }
 
+  if (metrics.obsLag?.consecutiveLagSamples >= 2 && (metrics.streamingActive===true||metrics.recordingActive===true)) {
+    conditions.push({key:'obs-render-encode-lag',health:'warning',severity:'warning',message:'Sustained OBS rendering or encoding lag'});
+  }
+  if (metrics.thermalStatus==='limited') conditions.push({key:'thermal-limit',health:'warning',severity:'warning',message:'CPU thermal or power limit reported'});
   if (apps.shade?.running === true && apps.shade?.mounted === false) {
     conditions.push({ key: 'shade-unmounted', health: 'warning', severity: 'warning', message: 'Shade storage unmounted' });
   }
@@ -936,7 +942,14 @@ function maybeSample(agent) {
     diskFreePercent: agent.metrics?.diskFreePercent ?? null,
     obsRunning: agent.metrics?.obsRunning ?? null,
     obsWebSocketReachable: agent.metrics?.obsWebSocketReachable ?? null,
-    streamingActive: agent.metrics?.streamingActive ?? null
+    streamingActive: agent.metrics?.streamingActive ?? null,
+    uptimeSeconds:agent.metrics?.uptimeSeconds??null,
+    localIp:agent.metrics?.localIp??null,
+    uploadMbps:agent.metrics?.network?.uploadMbps??null,
+    downloadMbps:agent.metrics?.network?.downloadMbps??null,
+    agentRssMb:agent.metrics?.agentRssMb??null,
+    obsStats:agent.metrics?.obsStats??null,
+    recordingActive:agent.metrics?.recordingActive??null
   });
   if (samples.length > MAX_SAMPLES) samples.splice(0, samples.length - MAX_SAMPLES);
   state.samples[agent.agentId] = samples;
@@ -959,6 +972,10 @@ function mediaForRoom(roomId, limit = 12) {
     .slice(0, safeLimit);
 }
 
+function visibleMediaForRoom(roomId,user,limit){
+  const items=mediaForRoom(roomId,limit);
+  return hasPermission(user,'technical:view')?items:items.map(({sourcePath,routedPath,...item})=>item);
+}
 function businessForRoom(roomId) {
   const value = state.business?.[roomId];
   return value && typeof value === 'object' ? value : null;
@@ -1316,9 +1333,9 @@ function controlRooms(user) {
       capabilities: agent.capabilities || []
     };
 
-    if (hasPermission(user, 'technical:view')) room.metrics = agent.metrics || {};
+    if (hasPermission(user, 'technical:view')) { room.metrics = agent.metrics || {}; room.operations=operations.publicRoom(agent); }
     if (hasPermission(user, 'sales:view')) room.business = businessForRoom(agent.roomId);
-    if (hasPermission(user, 'clips:view')) room.clips = mediaForRoom(agent.roomId, 8);
+    if (hasPermission(user, 'clips:view')) room.clips = visibleMediaForRoom(agent.roomId, user, 8);
 
     return room;
   }).sort((a, b) => a.roomName.localeCompare(b.roomName));
@@ -1399,7 +1416,8 @@ async function heartbeat(req, res) {
   reconcile(agent);
   maybeSample(agent);
   schedulePersist();
-  return sendJson(res, 200, { ok: true, health: agent.health, commands: [] });
+  operations.ingest(agent);
+  return sendJson(res, 200, { ok: true, health: agent.health, commands: operations.commands(agent), policy:operations.policy(agent) });
 }
 
 async function ingestAgentMedia(req, res) {
@@ -1430,6 +1448,9 @@ async function ingestAgentMedia(req, res) {
     shadeAttempted: Boolean(body.shadeAttempted),
     shadeVerified: Boolean(body.shadeVerified),
     shadePath: body.shadePath ? String(body.shadePath) : '',
+    sourcePath: String(body.sourcePath||'').slice(0,2048),
+    routedPath: String(body.routedPath||'').slice(0,2048),
+    routingStatus: String(body.routingStatus||'legacy').slice(0,40),
     error: body.error ? String(body.error).slice(0, 500) : '',
     trigger: String(body.trigger || '').slice(0, 80),
     shadeShareUrl: '',
@@ -1794,6 +1815,7 @@ async function removeAgent(req, res, agentId) {
   return sendJson(res, 200, { ok: true, removedAgentId: agentId });
 }
 
+const operations = createOperations({dataDir:DATA_DIR,requirePermission,agentByToken,readJson,sendJson,agents:()=>state.agents,roomName:displayRoomName,roomSamples:agent=>state.samples[agent.agentId]||[],offlineMs:OFFLINE_AFTER_MS});
 const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, corsHeaders());
@@ -1803,6 +1825,8 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
 
   try {
+    if (req.method==='GET' && servePortal(req,res,url)) return;
+    if (url.pathname.startsWith('/api/ops/')||url.pathname.startsWith('/api/agent/ops/')||url.pathname==='/slack/version') return await operations.handle(req,res,url);
     if (req.method === 'GET' && url.pathname === '/health') {
       return sendJson(res, 200, {
         ok: true,
@@ -1876,7 +1900,7 @@ const server = http.createServer(async (req, res) => {
       const user = requirePermission(req, res, 'clips:view');
       if (!user) return;
       const roomId = decodeURIComponent(url.pathname.split('/')[3] || '');
-      return sendJson(res, 200, { roomId, media: mediaForRoom(roomId, Number(url.searchParams.get('limit') || 50)) });
+      return sendJson(res, 200, { roomId, media: visibleMediaForRoom(roomId, user, Number(url.searchParams.get('limit') || 50)) });
     }
 
     if (req.method === 'GET' && url.pathname.startsWith('/api/rooms/') && url.pathname.endsWith('/business')) {
@@ -1917,6 +1941,7 @@ setInterval(() => {
   for (const agent of Object.values(state.agents)) if (reconcile(agent)) changed = true;
   if (changed) schedulePersist();
 
+  operations.cleanup();
   const now = Date.now();
   for (const [token, session] of sessions) if (session.expiresAt <= now) sessions.delete(token);
 

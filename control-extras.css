@@ -756,3 +756,6 @@ body.room-focus-mode .room-live-layout .room-video-stage {
     grid-template-columns: 1fr 1fr;
   }
 }
+
+
+.agent-operations-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;padding:10px}.agent-operations-grid>div{display:grid;gap:4px;min-width:0;background:rgba(255,255,255,.035);padding:10px;border-radius:6px}.agent-operations-grid span,.agent-operations-actions small{font-size:11px;color:#9aa7b8}.agent-operations-grid strong{font-size:13px;overflow-wrap:anywhere}.agent-operations-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:0 10px 12px}

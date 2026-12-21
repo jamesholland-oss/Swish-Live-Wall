@@ -698,6 +698,23 @@ function arrangeRoomDetailLayout(room) {
   if (frame && matchingStream) frame.dataset.platform = platformFor(matchingStream);
 }
 
+function renderAgentOperations(room) {
+  let section=els.roomDetail.querySelector('.agent-operations');
+  if(!userCan('technical:view')){section?.remove();return;}
+  if(!section){section=document.createElement('section');section.className='production-health agent-operations';els.roomDetail.append(section);}
+  const m=room.metrics||{},ops=room.operations||{},n=m.network||{},stat=m.obsStats||{};
+  const fmt=(x,unit='')=>typeof x==='number'&&Number.isFinite(x)?x.toFixed(1)+unit:'—';
+  const values=[['Network upload',fmt(n.uploadMbps,' Mbps')],['Download',fmt(n.downloadMbps,' Mbps')],['Memory pressure',fmt(m.memoryPressurePercent,'%')],['Swap',fmt(m.swapUsedMb,' MB')],['Thermal',m.thermalStatus||'—'],['Render skipped',stat.renderSkippedFrames??'—'],['Encoding skipped',stat.outputSkippedFrames??'—'],['Agent RAM',fmt(m.agentRssMb,' MB')],['OBS recording path',m.recordingDirectory||'—'],['Routing',m.routing?.enabled?'Enabled':ops.supported?'Disabled':'Legacy agent'],['Rename helper',m.routing?.helperAvailable?'Ready':'Unavailable'],['Agent mode',m.agentMode||'Legacy']];
+  section.innerHTML='<div class="room-panel-head"><span>AGENT OPERATIONS</span><small>Live measurements</small></div><div class="agent-operations-grid">'+values.map(([label,value])=>'<div><span>'+escapeHtml(label)+'</span><strong>'+escapeHtml(String(value))+'</strong></div>').join('')+'</div><div class="agent-operations-actions"></div>';
+  const actions=section.querySelector('.agent-operations-actions');
+  const open=document.createElement('button');open.className='ghost';open.textContent='Open monitoring portal';open.addEventListener('click',()=>window.swish.openMonitor().catch(err=>console.error(err.message)));actions.append(open);
+  if(userCan('settings:manage')&&ops.supported){
+    const b=document.createElement('button');b.className='ghost';b.textContent=ops.mediaRoutingEnabled?'Disable room routing':'Enable room routing';
+    b.addEventListener('click',async()=>{b.disabled=true;try{await fetchJson('/api/ops/rooms/'+encodeURIComponent(room.roomId)+'/settings',{method:'POST',body:JSON.stringify({mediaRoutingEnabled:!ops.mediaRoutingEnabled})});await refreshControlData();}catch(err){b.title=err.message;b.textContent='Routing change failed';}finally{b.disabled=false;}});actions.append(b);
+    const hint=document.createElement('small');hint.textContent=ops.globalRouting?'Global routing enabled':'Global routing disabled — open portal to manage';actions.append(hint);
+  }
+}
+
 const baseRenderRoomDetail = renderRoomDetail;
 renderRoomDetail = function renderRoomDetailWithAdmin(force = false) {
   baseRenderRoomDetail(force);
@@ -708,6 +725,7 @@ renderRoomDetail = function renderRoomDetailWithAdmin(force = false) {
   renderProductionHealth(room);
   renderBusinessPanel(room);
   renderRecentMedia(room);
+  renderAgentOperations(room);
 
   let bar = els.roomDetail.querySelector('.room-admin-bar');
   if (userCan('settings:manage')) {

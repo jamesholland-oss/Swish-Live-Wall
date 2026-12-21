@@ -4,8 +4,12 @@ const path = require('path');
 const crypto = require('crypto');
 const net = require('net');
 const { execFile } = require('child_process');
+const { createTelemetry, createLagSampler } = require('./telemetry');
+const { routeFinalizedMedia } = require('./media-router');
+const { collectDiagnostics } = require('./diagnostics-v2');
+const { launchStoppedObs } = require('./recovery');
 
-const AGENT_VERSION = '2.0.0-beta.32';
+const AGENT_VERSION = '1.0.0-dev.1';
 const MAX_DIAGNOSTIC_BYTES = 25 * 1024 * 1024;
 
 function ensureDir(dir) {
@@ -100,145 +104,30 @@ async function shadeMountStatus() {
 }
 
 async function waitForStableFile(filePath, attempts = 24, delayMs = 500) {
-  let lastSize = -1;
+  let lastSize = -1, lastModified = -1;
   let stableReads = 0;
   for (let i = 0; i < attempts; i += 1) {
     try {
       const stat = await fs.promises.stat(filePath);
       if (stat.isFile() && stat.size > 0) {
-        if (stat.size === lastSize) stableReads += 1;
+        if (stat.size === lastSize && stat.mtimeMs === lastModified) stableReads += 1;
         else stableReads = 0;
-        lastSize = stat.size;
+        lastSize = stat.size; lastModified = stat.mtimeMs;
         if (stableReads >= 2) return stat;
       }
     } catch (_) {}
     await new Promise((resolve) => setTimeout(resolve, delayMs));
   }
-  try {
-    const stat = await fs.promises.stat(filePath);
-    return stat.isFile() && stat.size > 0 ? stat : null;
-  } catch (_) {
-    return null;
-  }
+  return null;
 }
 
-function roomMediaDirectoryFromObsPath(sourcePath, kind) {
-  const sourceDir = path.dirname(sourcePath);
-  const parsed = path.parse(sourceDir);
-  const relativeDir = sourceDir.slice(parsed.root.length);
-  const parts = relativeDir.split(path.sep).filter(Boolean);
-
-  let vodIndex = -1;
-  for (let index = parts.length - 1; index >= 1; index -= 1) {
-    if (/^vods?$/i.test(parts[index]) && /^content$/i.test(parts[index - 1])) {
-      vodIndex = index;
-      break;
-    }
-  }
-
-  if (vodIndex < 0) return '';
-  if (kind === 'clip') parts[vodIndex] = 'CLIPS';
-  else if (kind !== 'vod') return '';
-
-  return path.join(parsed.root || path.sep, ...parts);
-}
-
-async function destinationForMedia(sourcePath, kind) {
-  const sourceStat = await waitForStableFile(sourcePath);
-  if (!sourceStat) {
-    return { destinationPath: '', attempted: true, verified: false, error: 'Source media file was not readable after save.' };
-  }
-
-  // Every room already points OBS at its own CONTENT/VODS folder. For replay
-  // clips, preserve that exact room path and swap only VODS -> CLIPS.
-  // Example:
-  // /Volumes/Swish Drive/1 - STREAM/8 - SWISH WAX/CONTENT/VODS/file.mp4
-  // becomes:
-  // /Volumes/Swish Drive/1 - STREAM/8 - SWISH WAX/CONTENT/CLIPS/file.mp4
-  const roomDestinationDir = roomMediaDirectoryFromObsPath(sourcePath, kind);
-  if (kind === 'clip' && roomDestinationDir) {
-    try {
-      await fs.promises.mkdir(roomDestinationDir, { recursive: true });
-    } catch (err) {
-      return { destinationPath: '', attempted: true, verified: false, sourceStat, error: `Unable to create room CLIPS folder: ${err.message}` };
-    }
-
-    const fileName = path.basename(sourcePath);
-    let destinationPath = path.join(roomDestinationDir, fileName);
-
-    try {
-      const existing = await fs.promises.stat(destinationPath);
-      if (existing.isFile() && existing.size === sourceStat.size) {
-        return { destinationPath, attempted: true, verified: true, sourceStat };
-      }
-
-      const parsed = path.parse(fileName);
-      destinationPath = path.join(roomDestinationDir, `${parsed.name}-${Date.now()}${parsed.ext}`);
-    } catch (_) {}
-
-    try {
-      await fs.promises.copyFile(sourcePath, destinationPath);
-      const destinationStat = await fs.promises.stat(destinationPath);
-      return {
-        destinationPath,
-        attempted: true,
-        verified: destinationStat.isFile() && destinationStat.size === sourceStat.size,
-        sourceStat,
-        error: destinationStat.size === sourceStat.size ? '' : 'Room CLIPS copy size did not match the local file.'
-      };
-    } catch (err) {
-      return { destinationPath, attempted: true, verified: false, sourceStat, error: `Room CLIPS copy failed: ${err.message}` };
-    }
-  }
-
-  const mount = await shadeMountStatus();
-  if (!mount.mounted || !mount.mountPath) {
-    return { destinationPath: '', attempted: true, verified: false, sourceStat, error: 'Shade storage is not mounted.' };
-  }
-
-  const folder = kind === 'clip' ? 'CLIPS' : 'VOD';
-  const destinationDir = path.join(mount.mountPath, 'Content', folder);
-  try {
-    await fs.promises.mkdir(destinationDir, { recursive: true });
-  } catch (err) {
-    return { destinationPath: '', attempted: true, verified: false, sourceStat, error: `Unable to create Shade/${folder}: ${err.message}` };
-  }
-
-  const fileName = path.basename(sourcePath);
-  let destinationPath = path.join(destinationDir, fileName);
-
-  try {
-    const existing = await fs.promises.stat(destinationPath);
-    if (existing.isFile() && existing.size === sourceStat.size) {
-      return { destinationPath, attempted: true, verified: true, sourceStat };
-    }
-
-    const parsed = path.parse(fileName);
-    destinationPath = path.join(destinationDir, `${parsed.name}-${Date.now()}${parsed.ext}`);
-  } catch (_) {}
-
-  try {
-    await fs.promises.copyFile(sourcePath, destinationPath);
-    const destinationStat = await fs.promises.stat(destinationPath);
-    return {
-      destinationPath,
-      attempted: true,
-      verified: destinationStat.isFile() && destinationStat.size === sourceStat.size,
-      sourceStat,
-      error: destinationStat.size === sourceStat.size ? '' : 'Shade copy size did not match the local file.'
-    };
-  } catch (err) {
-    return { destinationPath, attempted: true, verified: false, sourceStat, error: `Shade copy failed: ${err.message}` };
-  }
-}
-
-async function productionAppMetrics(snapshot, cachedVersions) {
+async function productionAppMetrics(snapshot, cachedVersions, cachedMount) {
   const obs = processHas(snapshot, ['/obs.app/', 'obs.app/contents/macos/obs', '/contents/macos/obs', 'obs64.exe']);
   const shade = processHas(snapshot, ['/shade.app/', 'shade.app/contents', '\\shade.exe', ' shade ']);
   const obsbot = processHas(snapshot, ['obsbot center', 'obsbot_center', '/obsbot']);
   const insta360 = processHas(snapshot, ['insta360 link controller', 'insta360 link', '/insta360']);
   const streamDeck = processHas(snapshot, ['stream deck', 'streamdeck']);
-  const mount = await shadeMountStatus();
+  const mount = cachedMount || await shadeMountStatus();
   return {
     checkedAt: new Date().toISOString(),
     obs: { running: obs, version: cachedVersions.obs || '' },
@@ -315,49 +204,49 @@ function obsAuthentication(password, challenge, salt) {
 }
 
 async function queryObsWebSocket({ host, port, password }) {
-  const reachable = await tcpReachable(host, port);
-  if (!reachable) return { obsWebSocketReachable: false, obsWebSocketAuthenticated: false, streamingActive: null, streamReconnecting: null };
-  if (typeof WebSocket === 'undefined') return { obsWebSocketReachable: true, obsWebSocketAuthenticated: false, streamingActive: null, streamReconnecting: null };
-  return new Promise((resolve) => {
-    let socket;
-    let finished = false;
-    let identified = false;
-    const requestId = crypto.randomUUID();
-    const finish = (value) => {
-      if (finished) return;
-      finished = true;
-      clearTimeout(timer);
-      try { socket?.close(); } catch (_) {}
-      resolve({ obsWebSocketReachable: true, obsWebSocketAuthenticated: false, streamingActive: null, streamReconnecting: null, ...value });
-    };
-    const timer = setTimeout(() => finish({}), 2500);
-    try { socket = new WebSocket(`ws://${host}:${Number(port)}`); }
-    catch (_) { finish({ obsWebSocketReachable: false }); return; }
-    socket.addEventListener('message', (event) => {
-      try {
-        const message = JSON.parse(String(event.data));
-        if (message.op === 0) {
-          const hello = message.d || {};
-          const auth = hello.authentication;
-          if (auth && !password) { finish({ obsWebSocketAuthenticated: false }); return; }
-          const identify = { op: 1, d: { rpcVersion: 1 } };
-          if (auth) identify.d.authentication = obsAuthentication(password, auth.challenge, auth.salt);
-          socket.send(JSON.stringify(identify));
-          return;
+  const base = { obsWebSocketReachable:false,obsWebSocketAuthenticated:false,streamingActive:null,streamReconnecting:null,recordingActive:null,obsStats:null,recordingDirectory:null };
+  if (typeof WebSocket === 'undefined') return base;
+  return new Promise(resolve => {
+    let socket,finished=false,identified=false,reachable=false;
+    const pending=new Map(), results={...base};
+    const finish=()=>{if(finished)return;finished=true;clearTimeout(timer);try{socket?.close();}catch(_){} resolve({...results,obsWebSocketReachable:reachable,obsWebSocketAuthenticated:identified});};
+    const timer=setTimeout(finish,3500);
+    try{socket=new WebSocket(`ws://${host}:${Number(port)}`);}catch(_){finish();return;}
+    socket.addEventListener('open',()=>reachable=true);
+    socket.addEventListener('message',event=>{
+      try{
+        const message=JSON.parse(String(event.data)),d=message.d||{};
+        if(message.op===0){
+          const auth=d.authentication;if(auth&&!password){finish();return;}
+          const identify={op:1,d:{rpcVersion:1,eventSubscriptions:0}};
+          if(auth)identify.d.authentication=obsAuthentication(password,auth.challenge,auth.salt);
+          socket.send(JSON.stringify(identify));return;
         }
-        if (message.op === 2) {
-          identified = true;
-          socket.send(JSON.stringify({ op: 6, d: { requestType: 'GetStreamStatus', requestId, requestData: {} } }));
-          return;
+        if(message.op===2){
+          identified=true;
+          for(const name of ['GetStreamStatus','GetRecordStatus','GetStats','GetRecordDirectory']){
+            const requestId=crypto.randomUUID();pending.set(requestId,name);
+            socket.send(JSON.stringify({op:6,d:{requestType:name,requestId,requestData:{}}}));
+          }return;
         }
-        if (message.op === 7 && message.d?.requestId === requestId) {
-          if (!message.d?.requestStatus?.result) { finish({ obsWebSocketAuthenticated: identified }); return; }
-          finish({ obsWebSocketAuthenticated: identified, streamingActive: Boolean(message.d.responseData?.outputActive), streamReconnecting: Boolean(message.d.responseData?.outputReconnecting) });
+        if(message.op!==7||!pending.has(d.requestId))return;
+        const name=pending.get(d.requestId);pending.delete(d.requestId);
+        if(d.requestStatus?.result){
+          const value=d.responseData||{};
+          const bool=x=>typeof x==='boolean'?x:null;
+          const num=x=>typeof x==='number'&&Number.isFinite(x)?x:null;
+          if(name==='GetStreamStatus'){
+            results.streamingActive=bool(value.outputActive);results.streamReconnecting=bool(value.outputReconnecting);
+            results.streamOutput={bytes:num(value.outputBytes),skippedFrames:num(value.outputSkippedFrames),totalFrames:num(value.outputTotalFrames),durationMs:num(value.outputDuration)};
+          }
+          if(name==='GetRecordStatus')results.recordingActive=bool(value.outputActive);
+          if(name==='GetRecordDirectory')results.recordingDirectory=typeof value.recordDirectory==='string'?value.recordDirectory.slice(0,2048):null;
+          if(name==='GetStats')results.obsStats=Object.fromEntries(['activeFps','averageFrameRenderTime','renderSkippedFrames','renderTotalFrames','outputSkippedFrames','outputTotalFrames','cpuUsage','memoryUsage'].map(key=>[key,num(value[key])]));
         }
-      } catch (_) {}
+        if(!pending.size)finish();
+      }catch(_){}
     });
-    socket.addEventListener('error', () => finish({}));
-    socket.addEventListener('close', () => { if (!finished) finish({ obsWebSocketAuthenticated: identified }); });
+    socket.addEventListener('error',finish);socket.addEventListener('close',finish);
   });
 }
 
@@ -504,9 +393,32 @@ function startAgent(options = {}) {
   let obsEventConnecting = false;
   const seenMediaEvents = new Set();
   const sampleCpu = createCpuSampler();
+  const telemetry = createTelemetry(execFilePromise);
+  const sampleLag=createLagSampler();
+  const routingStats={routed:0,blocked:0,lastAt:null,lastStatus:null,lastError:null};
+  const renameHelper = options.renameHelper || process.env.SWISH_RENAME_HELPER || (process.resourcesPath ? path.join(process.resourcesPath,'swish-rename-exclusive') : '');
+  const routerAvailable = process.platform === 'darwin' && Boolean(renameHelper) && fs.existsSync(renameHelper);
+  let policy = { mediaRoutingEnabled:false,recoveryEnabled:false,leaseUntil:0 };
+  let lastMetrics = {}, slowMetrics = null, slowAt = 0;
+  let activeJob = null, legacyJob = null;
+  const seenJobsFile = path.join(stateDir,'completed-job-ids.json');
+  const seenJobs = new Set(readJson(seenJobsFile,[]));
+  const routingAllowed = () => !stopped && routerAvailable && policy.mediaRoutingEnabled === true && Date.now()<policy.leaseUntil;
+  const recoveryAllowed = () => !stopped && policy.recoveryEnabled === true && Date.now()<policy.leaseUntil && ['127.0.0.1','localhost','::1'].includes(obsHost);
+  function applyPolicy(next) {
+    const ttl = next && Number(next.leaseMs);
+    policy={mediaRoutingEnabled:next?.mediaRoutingEnabled===true,recoveryEnabled:next?.recoveryEnabled===true,leaseUntil:Date.now()+Math.min(45000,Math.max(0,Number.isFinite(ttl)?ttl:0))};
+  }
+  let mediaQueue = Promise.resolve(), queuedMedia=0;
+  function enqueueMedia(kind, source) {
+    if (queuedMedia>=20) { routingStats.blocked++;routingStats.lastStatus='queue-full';routingStats.lastError='Media queue limit; source retained.';routingStats.lastAt=new Date().toISOString();console.warn('[Swish Agent] Media queue limit; file retained.'); return; }
+    queuedMedia++;
+    mediaQueue=mediaQueue.then(()=>reportMedia(kind,source)).catch(err=>console.error('[Swish Agent] Media event failed:',err.message)).finally(()=>queuedMedia--);
+  }
+
 
   async function refreshVersions() {
-    if (Date.now() - versionCacheAt < 15 * 60 * 1000) return versionCache;
+    if (Date.now() - versionCacheAt < 24 * 60 * 60 * 1000) return versionCache;
     versionCacheAt = Date.now();
     versionCache = {
       obs: await appVersion(['/Applications/OBS.app']),
@@ -524,7 +436,7 @@ function startAgent(options = {}) {
     const response = await fetch(`${serverUrl}/api/agent/enroll`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${enrollmentKey}` },
-      body: JSON.stringify({ roomName, hostname: os.hostname(), platform: `${process.platform}-${process.arch}` })
+      body: JSON.stringify({ roomName, hostname: os.hostname(), platform: `${process.platform}-${process.arch}` }), signal:AbortSignal.timeout(12000)
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || `Enrollment failed (${response.status})`);
@@ -541,6 +453,7 @@ function startAgent(options = {}) {
 
     const stableStat = await waitForStableFile(sourcePath);
     if (!stableStat) {
+      routingStats.blocked++;routingStats.lastStatus='unstable';routingStats.lastError='Recording was not stable and readable; source retained.';routingStats.lastAt=new Date().toISOString();
       console.error(`[Swish Agent] Saved media was not readable: ${sourcePath}`);
       return;
     }
@@ -558,13 +471,21 @@ function startAgent(options = {}) {
       if (first) seenMediaEvents.delete(first);
     }
 
-    const shade = await destinationForMedia(sourcePath, kind);
+    const routeKind = kind === 'clip' || /replay/i.test(fileName) ? 'clip' : 'vod';
+    const route = await routeFinalizedMedia({source:sourcePath,kind:routeKind,sourceStat:stableStat,enabled:routingAllowed(),stillEnabled:routingAllowed,helper:renameHelper});
+    if(route.status==='moved')routingStats.routed++;else if(['blocked','error'].includes(route.status))routingStats.blocked++;
+    routingStats.lastAt=new Date().toISOString();routingStats.lastStatus=route.status;routingStats.lastError=route.error||null;
+    const finalPath=route.destinationPath||sourcePath;
+    const mount=await shadeMountStatus();
+    const shadeLocal=mount.mounted && mount.mountPath && (finalPath.startsWith(mount.mountPath+path.sep));
+    const organized=route.verified || (route.status==='disabled' && route.plannedPath===sourcePath);
+    const shade={attempted:route.attempted,verified:Boolean(shadeLocal&&organized),destinationPath:shadeLocal&&organized?finalPath:'',error:route.error||''};
     const auth = await enroll();
 
     let playerRecognition = null;
     if (kind === 'clip' && extractClipPlayer) {
       try {
-        playerRecognition = await extractClipPlayer(sourcePath);
+        playerRecognition = await extractClipPlayer(finalPath);
       } catch (err) {
         console.error(`[Swish Agent] Local player OCR failed: ${err.message}`);
         playerRecognition = {
@@ -586,7 +507,7 @@ function startAgent(options = {}) {
         },
         body: JSON.stringify({
           eventId,
-          kind,
+          kind: routeKind,
           fileName,
           createdAt: new Date(stableStat.mtimeMs || Date.now()).toISOString(),
           sourceBytes: stableStat.size,
@@ -594,10 +515,11 @@ function startAgent(options = {}) {
           shadeAttempted: shade.attempted,
           shadeVerified: shade.verified,
           shadePath: shade.destinationPath || '',
+          sourcePath, routingStatus:route.status, routedPath:route.destinationPath||route.plannedPath||'',
           error: shade.error || '',
           trigger: kind === 'clip' ? 'obs-replay-buffer' : 'obs-recording',
-          playerRecognition: kind === 'clip' ? playerRecognition : null
-        })
+          playerRecognition: routeKind === 'clip' ? playerRecognition : null
+        }), signal:AbortSignal.timeout(12000)
       });
       if (!response.ok) console.error(`[Swish Agent] Media event upload failed (${response.status})`);
     } catch (err) {
@@ -659,20 +581,10 @@ function startAgent(options = {}) {
         const eventData = message.d?.eventData || {};
 
         if (eventType === 'ReplayBufferSaved' && eventData.savedReplayPath) {
-          reportMedia('clip', String(eventData.savedReplayPath)).catch((err) => {
-            console.error(`[Swish Agent] Replay processing failed: ${err.message}`);
-          });
-          return;
+          enqueueMedia('clip',String(eventData.savedReplayPath)); return;
         }
-
-        if (
-          eventType === 'RecordStateChanged' &&
-          eventData.outputActive === false &&
-          eventData.outputPath
-        ) {
-          reportMedia('vod', String(eventData.outputPath)).catch((err) => {
-            console.error(`[Swish Agent] VOD processing failed: ${err.message}`);
-          });
+        if (eventType === 'RecordStateChanged' && eventData.outputState === 'OBS_WEBSOCKET_OUTPUT_STOPPED' && eventData.outputActive === false && eventData.outputPath) {
+          enqueueMedia('vod',String(eventData.outputPath));
         }
       } catch (_) {}
     });
@@ -688,36 +600,62 @@ function startAgent(options = {}) {
   async function collectMetrics() {
     const processes = await processSnapshot();
     const running = await obsRunning(processes);
-    const disk = await diskMetrics();
-    const memory = await memoryMetrics();
-    const versions = await refreshVersions();
-    const productionApps = await productionAppMetrics(processes, versions);
-    let obs = { obsWebSocketReachable: false, obsWebSocketAuthenticated: false, streamingActive: null, streamReconnecting: null };
-    if (running) obs = await queryObsWebSocket({ host: obsHost, port: obsPort, password: obsPassword });
-    productionApps.obs.running = running;
-    return { cpuPercent: sampleCpu(), ...memory, uptimeSeconds: Math.round(os.uptime()), localIp: primaryLocalIp(), obsRunning: running, productionApps, ...obs, ...disk };
-  }
-
-  async function handleCommands(commands, auth) {
-    if (!Array.isArray(commands) || !commands.length) return;
-    for (const command of commands.slice(0, 3)) {
-      if (command?.type !== 'collect-diagnostics' || !command.id) continue;
-      let bundle;
-      try {
-        bundle = await buildDiagnosticsBundle(stateDir, command.hours || 24);
-        const body = fs.readFileSync(bundle.archivePath);
-        const response = await fetch(`${serverUrl}/api/agent/diagnostics/${encodeURIComponent(command.id)}`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/zip', 'x-swish-file-name': path.basename(bundle.archivePath), authorization: `Bearer ${auth.token}` },
-          body
-        });
-        if (!response.ok && response.status !== 404) console.error(`[Swish Agent] Diagnostics upload failed (${response.status})`);
-      } catch (err) {
-        console.error(`[Swish Agent] Diagnostics collection failed: ${err.message}`);
-      } finally {
-        if (bundle?.archivePath) { try { fs.unlinkSync(bundle.archivePath); } catch (_) {} }
-      }
+    if (!slowMetrics || Date.now()-slowAt>=60000) {
+      slowAt=Date.now();
+      const [disk,memory,versions]=await Promise.all([diskMetrics(),memoryMetrics(),refreshVersions()]);
+      slowMetrics={disk,memory,versions,mount:await shadeMountStatus()};
     }
+    const rawMemory = Math.round((1-os.freemem()/os.totalmem())*1000)/10;
+    const memory={...slowMetrics.memory,memoryRawUsedPercent:rawMemory,memoryUsedGb:Math.round((os.totalmem()-os.freemem())/1024**3*10)/10};
+    if(memory.memoryMetric==='used')memory.memoryPercent=rawMemory;
+    const productionApps=await productionAppMetrics(processes,slowMetrics.versions,slowMetrics.mount);
+    const [extra,obs]=await Promise.all([telemetry.sample(),running?queryObsWebSocket({host:obsHost,port:obsPort,password:obsPassword}):Promise.resolve({obsWebSocketReachable:false,obsWebSocketAuthenticated:false,streamingActive:null,recordingActive:null,streamReconnecting:null})]);
+    productionApps.obs.running=running;
+    return {cpuPercent:sampleCpu(),...memory,uptimeSeconds:Math.round(os.uptime()),localIp:primaryLocalIp(),obsRunning:running,productionApps,...obs,...slowMetrics.disk,...extra,
+      obsLag:sampleLag(obs),routing:{enabled:routingAllowed(),helperAvailable:routerAvailable,pending:queuedMedia,...routingStats}, recovery:{enabled:recoveryAllowed()}, agentMode:options.standalone?'standalone':'embedded'};
+  }
+  async function ackJob(auth,job,result) {
+    const resp=await fetch(`${serverUrl}/api/agent/ops/jobs/${encodeURIComponent(job.id)}/result`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${auth.token}`},body:JSON.stringify(result),signal:AbortSignal.timeout(15000)});
+    if(!resp.ok)throw new Error('Could not report job status ('+resp.status+').');
+  }
+  async function runJob(job,auth) {
+    if(!['collect-diagnostics','launch-obs'].includes(job.type)||!job.id||Date.now()>=Date.parse(job.expiresAt||0))return;
+    if(seenJobs.has(job.id))return;
+    // Persist a unique ID before execution; after a restart never replay an approved recovery.
+    seenJobs.add(job.id);
+    while(seenJobs.size>300)seenJobs.delete(seenJobs.values().next().value);
+    writeJson(seenJobsFile,[...seenJobs]);
+    let bundle;
+    try {
+      await ackJob(auth,job,{status:'running'});
+      if(job.type==='collect-diagnostics'){
+        bundle=await collectDiagnostics(stateDir,job.hours,{kind:job.category,metrics:lastMetrics});
+        const response=await fetch(`${serverUrl}/api/agent/ops/jobs/${encodeURIComponent(job.id)}/archive`,{method:'POST',headers:{'content-type':'application/zip','content-length':String(bundle.bytes),authorization:`Bearer ${auth.token}`},body:fs.createReadStream(bundle.archivePath),duplex:'half',signal:AbortSignal.timeout(10*60*1000)});
+        if(!response.ok)throw new Error('Archive upload failed ('+response.status+').');
+      }else{
+        if(!recoveryAllowed())throw new Error('Recovery is not enabled on this device.');
+        const result=await launchStoppedObs({isRunning:async()=>{const r=await execFilePromise('/bin/ps',['-axo','comm=']);if(!r.ok||!r.stdout.trim())throw new Error('Cannot verify OBS process state.');return obsRunning(r.stdout.toLowerCase());},query:()=>queryObsWebSocket({host:obsHost,port:obsPort,password:obsPassword}),stillApproved:()=>recoveryAllowed()&&Date.now()<Date.parse(job.expiresAt)});
+        await ackJob(auth,job,result);
+      }
+    }catch(err){await ackJob(auth,job,{status:'failed',detail:String(err.message||err).slice(0,300)}).catch(()=>{});}
+    finally{if(bundle?.archivePath)await fs.promises.unlink(bundle.archivePath).catch(()=>{});}
+  }
+  function handleCommands(commands, auth) {
+    if(!Array.isArray(commands)||activeJob||legacyJob)return;
+    const job=commands.find(c=>c&&c.opsVersion===1&&['collect-diagnostics','launch-obs'].includes(c.type)&&!seenJobs.has(c.id));
+    if(job){activeJob=runJob(job,auth).catch(err=>console.error('[Swish Agent] Job failed:',err.message)).finally(()=>activeJob=null);return;}
+    // Preserve existing Slack diagnostics workflow; upload via stream, not readFileSync.
+    const old=commands.find(c=>c?.type==='collect-diagnostics'&&c.id&&!c.opsVersion);
+    if(!old)return;
+    legacyJob=(async()=>{
+      let bundle;
+      try{
+        bundle=await buildDiagnosticsBundle(stateDir,old.hours||24);
+        const stat=await fs.promises.stat(bundle.archivePath);
+        const result=await fetch(`${serverUrl}/api/agent/diagnostics/${encodeURIComponent(old.id)}`,{method:'POST',headers:{'content-type':'application/zip','content-length':String(stat.size),'x-swish-file-name':path.basename(bundle.archivePath),authorization:`Bearer ${auth.token}`},body:fs.createReadStream(bundle.archivePath),duplex:'half',signal:AbortSignal.timeout(120000)});
+        if(!result.ok)throw new Error('Legacy diagnostics upload failed: '+result.status);
+      }finally{if(bundle?.archivePath)await fs.promises.unlink(bundle.archivePath).catch(()=>{});}
+    })().catch(err=>console.error('[Swish Agent] Diagnostics:',err.message)).finally(()=>legacyJob=null);
   }
 
   async function heartbeat() {
@@ -734,17 +672,18 @@ function startAgent(options = {}) {
           hostname: os.hostname(),
           platform: `${process.platform}-${process.arch}`,
           appVersion: AGENT_VERSION,
-          metrics: await collectMetrics(),
+          metrics: (lastMetrics = await collectMetrics()),
           capabilities: [
             'production-app-health',
             'shade-mount-health',
             'mac-memory-pressure',
             'diagnostics-bundle-v1',
             'obs-output-events-v1',
-            'media-routing-v1',
-            'local-apple-vision-ocr-v1'
+            'media-routing-v2',
+            ...(process.platform==='darwin' || process.platform==='linux' ? ['ops-jobs-v1'] : []),
+            ...(extractClipPlayer?['local-apple-vision-ocr-v1']:[])
           ]
-        })
+        }), signal:AbortSignal.timeout(12000)
       });
       if (response.status === 401) {
         credentials = null;
@@ -753,7 +692,8 @@ function startAgent(options = {}) {
       }
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || `Heartbeat failed (${response.status})`);
-      await handleCommands(data.commands, auth);
+      applyPolicy(data.policy);
+      handleCommands(data.commands, auth);
     } catch (err) {
       console.error(`[Swish Agent] ${err.message}`);
     } finally {

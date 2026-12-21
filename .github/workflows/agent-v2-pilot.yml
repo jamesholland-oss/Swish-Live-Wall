@@ -1,0 +1,21 @@
+name: Build standalone agent pilot (manual)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  agent:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm run check
+      - run: bash packaging/build-macos-agent.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: swish-agent-pilot-macos
+          path: dist/Swish-Agent-*-dev1.pkg
+          if-no-files-found: error
+          compression-level: 0

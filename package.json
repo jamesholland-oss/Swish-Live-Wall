@@ -1,7 +1,7 @@
 {
   "name": "swish-live-wall",
-  "version": "2.0.0-beta.38",
-  "description": "Swish Control — live multiview, protected room health dashboard, incidents, and background room agent",
+  "version": "2.0.0-beta.39.dev.1",
+  "description": "Swish Control \u2014 live multiview, protected room health dashboard, incidents, and background room agent",
   "main": "main.js",
   "author": "Swish Breaks",
   "license": "UNLICENSED",
@@ -9,10 +9,12 @@
     "start": "electron .",
     "start:server": "node control-server/server-wrapper.js",
     "start:agent": "node agent/agent.js",
-    "check": "node --check main.js && node --check preload.js && node --check renderer.js && node --check windows-tiktok-compat.js && node --check live-wall-compat.js && node --check auction-monitor.js && node --check windows-webview-polish.js && node --check network-compat.js && node --check control-extras.js && node --check agent/agent.js && node --check control-server/server-v2.js && node --check control-server/server-wrapper.js && node tests/live-wall.test.js",
+    "check": "node --check main.js && node --check preload.js && node --check renderer.js && node --check windows-tiktok-compat.js && node --check live-wall-compat.js && node --check auction-monitor.js && node --check windows-webview-polish.js && node --check network-compat.js && node --check control-extras.js && node --check agent/agent.js && node --check control-server/server-v2.js && node --check control-server/server-wrapper.js && node tests/live-wall.test.js && node --test tests/agent-v2.test.js",
     "dist:mac": "electron-builder --mac dmg zip --publish never",
     "dist:win": "electron-builder --win nsis portable --publish never",
-    "dist": "electron-builder -mwl --publish never"
+    "dist": "electron-builder -mwl --publish never",
+    "test:ops": "node --test tests/operations-integration.test.js",
+    "dist:agent:mac": "bash packaging/build-macos-agent.sh"
   },
   "devDependencies": {
     "electron": "latest",
@@ -64,4 +66,3 @@
     }
   }
 }
-

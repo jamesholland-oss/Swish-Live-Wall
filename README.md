@@ -117,3 +117,7 @@ The manual switch stays in the bottom-left tile. Landscape, Auto and Portrait 3Ã
 The beta.38 workflow publishes the arm64 Mac DMG as soon as its Mac job finishes, without waiting for Windows. Windows installer and portable assets attach to that release afterwards.
 
 Platform artwork sources: [Whatnot](https://github.com/homarr-labs/dashboard-icons/blob/main/svg/whatnot.svg), [TikTok](https://github.com/homarr-labs/dashboard-icons/blob/main/svg/tiktok.svg), [Fanatics](https://commons.wikimedia.org/wiki/File:Fanatics_company_logo.svg) (red flag mark from the published company logo). Marks identify the platforms displaying public streams; they do not imply endorsement.
+
+## Agent V2 development pilot
+
+See [AGENT_V2_PILOT.md](AGENT_V2_PILOT.md) for implementation scope, test commands, staging-only Mac packaging, safe migration/rollback and required production validation. The mobile monitoring portal is served by the separate server at `/monitor`. Version `2.0.0-beta.39.dev.1` is a development checkpoint, not a production release.
