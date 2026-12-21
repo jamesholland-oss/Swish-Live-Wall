@@ -7,9 +7,9 @@ const { execFile } = require('child_process');
 const { createTelemetry, createLagSampler } = require('./telemetry');
 const { routeFinalizedMedia } = require('./media-router');
 const { collectDiagnostics } = require('./diagnostics-v2');
-const { launchStoppedObs } = require('./recovery');
+const { launchStoppedObs, restartIdleObs } = require('./recovery');
 
-const AGENT_VERSION = '1.0.0-dev.1';
+const AGENT_VERSION = '1.0.0-dev.2';
 const MAX_DIAGNOSTIC_BYTES = 25 * 1024 * 1024;
 
 function ensureDir(dir) {
@@ -204,7 +204,7 @@ function obsAuthentication(password, challenge, salt) {
 }
 
 async function queryObsWebSocket({ host, port, password }) {
-  const base = { obsWebSocketReachable:false,obsWebSocketAuthenticated:false,streamingActive:null,streamReconnecting:null,recordingActive:null,obsStats:null,recordingDirectory:null };
+  const base = { obsWebSocketReachable:false,obsWebSocketAuthenticated:false,streamingActive:null,streamReconnecting:null,recordingActive:null,replayBufferActive:null,virtualCameraActive:null,obsStats:null,recordingDirectory:null };
   if (typeof WebSocket === 'undefined') return base;
   return new Promise(resolve => {
     let socket,finished=false,identified=false,reachable=false;
@@ -224,7 +224,7 @@ async function queryObsWebSocket({ host, port, password }) {
         }
         if(message.op===2){
           identified=true;
-          for(const name of ['GetStreamStatus','GetRecordStatus','GetStats','GetRecordDirectory']){
+          for(const name of ['GetStreamStatus','GetRecordStatus','GetReplayBufferStatus','GetVirtualCamStatus','GetStats','GetRecordDirectory']){
             const requestId=crypto.randomUUID();pending.set(requestId,name);
             socket.send(JSON.stringify({op:6,d:{requestType:name,requestId,requestData:{}}}));
           }return;
@@ -240,6 +240,8 @@ async function queryObsWebSocket({ host, port, password }) {
             results.streamOutput={bytes:num(value.outputBytes),skippedFrames:num(value.outputSkippedFrames),totalFrames:num(value.outputTotalFrames),durationMs:num(value.outputDuration)};
           }
           if(name==='GetRecordStatus')results.recordingActive=bool(value.outputActive);
+          if(name==='GetReplayBufferStatus')results.replayBufferActive=bool(value.outputActive);
+          if(name==='GetVirtualCamStatus')results.virtualCameraActive=bool(value.outputActive);
           if(name==='GetRecordDirectory')results.recordingDirectory=typeof value.recordDirectory==='string'?value.recordDirectory.slice(0,2048):null;
           if(name==='GetStats')results.obsStats=Object.fromEntries(['activeFps','averageFrameRenderTime','renderSkippedFrames','renderTotalFrames','outputSkippedFrames','outputTotalFrames','cpuUsage','memoryUsage'].map(key=>[key,num(value[key])]));
         }
@@ -398,7 +400,7 @@ function startAgent(options = {}) {
   const routingStats={routed:0,blocked:0,lastAt:null,lastStatus:null,lastError:null};
   const renameHelper = options.renameHelper || process.env.SWISH_RENAME_HELPER || (process.resourcesPath ? path.join(process.resourcesPath,'swish-rename-exclusive') : '');
   const routerAvailable = process.platform === 'darwin' && Boolean(renameHelper) && fs.existsSync(renameHelper);
-  let policy = { mediaRoutingEnabled:false,recoveryEnabled:false,leaseUntil:0 };
+  let policy = { mediaRoutingEnabled:false,recoveryEnabled:false,restartEnabled:false,leaseUntil:0 };
   let lastMetrics = {}, slowMetrics = null, slowAt = 0;
   let activeJob = null, legacyJob = null;
   const seenJobsFile = path.join(stateDir,'completed-job-ids.json');
@@ -407,7 +409,7 @@ function startAgent(options = {}) {
   const recoveryAllowed = () => !stopped && policy.recoveryEnabled === true && Date.now()<policy.leaseUntil && ['127.0.0.1','localhost','::1'].includes(obsHost);
   function applyPolicy(next) {
     const ttl = next && Number(next.leaseMs);
-    policy={mediaRoutingEnabled:next?.mediaRoutingEnabled===true,recoveryEnabled:next?.recoveryEnabled===true,leaseUntil:Date.now()+Math.min(45000,Math.max(0,Number.isFinite(ttl)?ttl:0))};
+    policy={mediaRoutingEnabled:next?.mediaRoutingEnabled===true,recoveryEnabled:next?.recoveryEnabled===true,restartEnabled:next?.restartEnabled===true,leaseUntil:Date.now()+Math.min(45000,Math.max(0,Number.isFinite(ttl)?ttl:0))};
   }
   let mediaQueue = Promise.resolve(), queuedMedia=0;
   function enqueueMedia(kind, source) {
@@ -619,7 +621,7 @@ function startAgent(options = {}) {
     if(!resp.ok)throw new Error('Could not report job status ('+resp.status+').');
   }
   async function runJob(job,auth) {
-    if(!['collect-diagnostics','launch-obs'].includes(job.type)||!job.id||Date.now()>=Date.parse(job.expiresAt||0))return;
+    if(!['collect-diagnostics','launch-obs','restart-idle-obs'].includes(job.type)||!job.id||Date.now()>=Date.parse(job.expiresAt||0))return;
     if(seenJobs.has(job.id))return;
     // Persist a unique ID before execution; after a restart never replay an approved recovery.
     seenJobs.add(job.id);
@@ -634,7 +636,9 @@ function startAgent(options = {}) {
         if(!response.ok)throw new Error('Archive upload failed ('+response.status+').');
       }else{
         if(!recoveryAllowed())throw new Error('Recovery is not enabled on this device.');
-        const result=await launchStoppedObs({isRunning:async()=>{const r=await execFilePromise('/bin/ps',['-axo','comm=']);if(!r.ok||!r.stdout.trim())throw new Error('Cannot verify OBS process state.');return obsRunning(r.stdout.toLowerCase());},query:()=>queryObsWebSocket({host:obsHost,port:obsPort,password:obsPassword}),stillApproved:()=>recoveryAllowed()&&Date.now()<Date.parse(job.expiresAt)});
+        if(job.type==='restart-idle-obs'&&!policy.restartEnabled)throw Error('Maintenance restart is not enabled.');
+        const action=job.type==='restart-idle-obs'?restartIdleObs:launchStoppedObs;
+        const result=await action({isRunning:async()=>{const r=await execFilePromise('/bin/ps',['-axo','comm=']);if(!r.ok||!r.stdout.trim())throw new Error('Cannot verify OBS process state.');return obsRunning(r.stdout.toLowerCase());},query:()=>queryObsWebSocket({host:obsHost,port:obsPort,password:obsPassword}),stillApproved:()=>recoveryAllowed()&&(job.type!=='restart-idle-obs'||policy.restartEnabled)&&Date.now()<Date.parse(job.expiresAt)});
         await ackJob(auth,job,result);
       }
     }catch(err){await ackJob(auth,job,{status:'failed',detail:String(err.message||err).slice(0,300)}).catch(()=>{});}
@@ -642,7 +646,7 @@ function startAgent(options = {}) {
   }
   function handleCommands(commands, auth) {
     if(!Array.isArray(commands)||activeJob||legacyJob)return;
-    const job=commands.find(c=>c&&c.opsVersion===1&&['collect-diagnostics','launch-obs'].includes(c.type)&&!seenJobs.has(c.id));
+    const job=commands.find(c=>c&&c.opsVersion===1&&['collect-diagnostics','launch-obs','restart-idle-obs'].includes(c.type)&&!seenJobs.has(c.id));
     if(job){activeJob=runJob(job,auth).catch(err=>console.error('[Swish Agent] Job failed:',err.message)).finally(()=>activeJob=null);return;}
     // Preserve existing Slack diagnostics workflow; upload via stream, not readFileSync.
     const old=commands.find(c=>c?.type==='collect-diagnostics'&&c.id&&!c.opsVersion);
@@ -681,6 +685,7 @@ function startAgent(options = {}) {
             'obs-output-events-v1',
             'media-routing-v2',
             ...(process.platform==='darwin' || process.platform==='linux' ? ['ops-jobs-v1'] : []),
+            ...(process.platform==='darwin'?['ops-restart-idle-obs-v1']:[]),
             ...(extractClipPlayer?['local-apple-vision-ocr-v1']:[])
           ]
         }), signal:AbortSignal.timeout(12000)

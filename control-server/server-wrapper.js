@@ -10,6 +10,7 @@ const crypto = require('crypto');
 const configuredSessionHours = Number(process.env.CONTROL_SESSION_HOURS || 0);
 process.env.CONTROL_SESSION_HOURS = String(Math.max(168, Number.isFinite(configuredSessionHours) ? configuredSessionHours : 0));
 
+const ENABLE_WARNING_ALERTS = process.env.SWISH_ALERT_WARNINGS==='1';
 const SLACK_WEBHOOK_URL = String(process.env.SLACK_WEBHOOK_URL || '');
 const SLACK_SIGNING_SECRET = String(process.env.SLACK_SIGNING_SECRET || '');
 const SLACK_BOT_TOKEN = String(process.env.SLACK_BOT_TOKEN || '');
@@ -90,11 +91,11 @@ global.fetch = async (url, options = {}) => {
 
         if (alert) {
           const issue = alert[2];
-          if (!isCriticalIssue(issue)) return new Response('', { status: 204 });
+          if (!isCriticalIssue(issue) && !ENABLE_WARNING_ALERTS) return new Response('', { status: 204 });
           if (issue === 'Agent offline' && inPlannedMaintenance()) return new Response('', { status: 204 });
         }
 
-        if (resolved && !isCriticalIssue(resolved[2])) {
+        if (resolved && !isCriticalIssue(resolved[2]) && !ENABLE_WARNING_ALERTS) {
           return new Response('', { status: 204 });
         }
 

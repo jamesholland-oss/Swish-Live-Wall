@@ -1815,7 +1815,7 @@ async function removeAgent(req, res, agentId) {
   return sendJson(res, 200, { ok: true, removedAgentId: agentId });
 }
 
-const operations = createOperations({dataDir:DATA_DIR,requirePermission,agentByToken,readJson,sendJson,agents:()=>state.agents,roomName:displayRoomName,roomSamples:agent=>state.samples[agent.agentId]||[],offlineMs:OFFLINE_AFTER_MS});
+const operations = createOperations({dataDir:DATA_DIR,requirePermission,agentByToken,readJson,sendJson,agents:()=>state.agents,roomName:displayRoomName,roomSamples:agent=>state.samples[agent.agentId]||[],incidents:()=>state.incidents,offlineMs:OFFLINE_AFTER_MS});
 const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, corsHeaders());

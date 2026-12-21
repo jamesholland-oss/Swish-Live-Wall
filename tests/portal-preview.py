@@ -5,7 +5,7 @@ root=pathlib.Path(__file__).resolve().parents[1]
 sock=socket.socket();sock.bind(("127.0.0.1",0));port=sock.getsockname()[1];sock.close()
 base=f"http://127.0.0.1:{port}"
 with tempfile.TemporaryDirectory(prefix="swish-portal-") as d:
-    env={"PATH":os.environ["PATH"],"HOME":d,"PORT":str(port),"DATA_DIR":d,"AGENT_ENROLLMENT_KEY":"test-enroll","CONTROL_USERS_JSON":json.dumps([{"email":"admin@test.invalid","password":"test-password","role":"admin"}]),"SWISH_OPS_RECOVERY_ENABLED":"1"}
+    env={"PATH":os.environ["PATH"],"HOME":d,"PORT":str(port),"DATA_DIR":d,"AGENT_ENROLLMENT_KEY":"test-enroll","CONTROL_USERS_JSON":json.dumps([{"email":"admin@test.invalid","password":"test-password","role":"admin"}]),"SWISH_OPS_RECOVERY_ENABLED":"1","SWISH_AI_API_KEY":"synthetic-test-key-no-provider-call"}
     p=subprocess.Popen(["node","control-server/server-wrapper.js"],cwd=root,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
     try:
         for _ in range(100):
@@ -26,22 +26,39 @@ with tempfile.TemporaryDirectory(prefix="swish-portal-") as d:
             page.locator("input[name=email]").fill("admin@test.invalid")
             page.locator("input[name=password]").fill("test-password")
             page.get_by_role("button",name="Sign in",exact=True).click()
-            page.get_by_text("TT Grails",exact=True).wait_for()
-            page.screenshot(path="/tmp/swish-portal-overview.png",full_page=True)
-            page.get_by_text("TT Grails",exact=True).click()
+            page.locator("#rooms").get_by_text("TT Grails",exact=True).wait_for()
+            if os.environ.get("SWISH_TEST_SCREENSHOTS"): page.screenshot(path="/tmp/swish-portal-overview.png",full_page=True)
+            page.locator("#rooms").get_by_text("TT Grails",exact=True).click()
             page.get_by_role("heading",name="TT Grails").wait_for()
             page.get_by_text("48.2 Mbps",exact=True).wait_for()
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"),"mobile horizontal overflow"
             page.evaluate("window.scrollTo(0,0)")
-            page.screenshot(path="/tmp/swish-portal-room.png",full_page=True)
+            if os.environ.get("SWISH_TEST_SCREENSHOTS"): page.screenshot(path="/tmp/swish-portal-room.png",full_page=True)
             page.get_by_role("button",name="Enable routing for this room").click()
             page.get_by_role("button",name="Disable routing for this room").wait_for()
             page.get_by_role("button",name="Request diagnostic archive").click()
             page.get_by_text("Diagnostic archive",exact=True).wait_for()
+            # Real portal preview and room scoping, deliberately no provider call.
+            wall_ai=page.locator("#detail .ai-conversation")
+            wall_ai.locator("textarea").fill("Why is OBS slow?")
+            wall_ai.get_by_role("button",name="Prepare AI analysis").click()
+            wall_ai.get_by_text("Confirm AI request",exact=True).wait_for()
+            assert "192.168" not in wall_ai.locator("pre").inner_text()
+            page.locator("#admin > summary").click()
+            page.get_by_role("button",name="Load operations report").click()
+            page.locator(".fleet-results table").wait_for()
+            assert page.locator(".fleet-results table tr").count()==4
+            knowledge=page.locator("#knowledge-admin")
+            knowledge.locator("input").fill("OBS troubleshooting")
+            knowledge.locator("textarea").fill("Review approved OBS settings.")
+            page.once("dialog",lambda d:d.accept())
+            knowledge.get_by_role("button",name="Save approved knowledge").click()
+            knowledge.get_by_text("OBS troubleshooting · sop",exact=True).wait_for()
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"),"mobile horizontal overflow after report/AI"
             assert not errors,errors
             page.get_by_role("button",name="Sign out").click()
             assert page.get_by_role("heading",name="Studio monitoring").is_visible()
             browser.close()
-            print("PASS: mobile login, room health, responsive layout, room routing toggle, queued diagnostic, sign out.")
+            print("PASS: mobile login, room health, responsive layout, room routing toggle, queued diagnostic, AI preview, fleet report, knowledge entry, sign out.")
     finally:
         p.terminate();p.wait(timeout=5)

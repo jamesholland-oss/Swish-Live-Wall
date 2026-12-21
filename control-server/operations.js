@@ -4,7 +4,9 @@ const fsp=fs.promises;
 const path=require('node:path');
 const crypto=require('node:crypto');
 const meraki=require('./meraki-readonly');
-const ai=require('./ai-diagnostics');
+const {createAi,buildContext}=require('./ai-diagnostics');
+const {createKnowledge}=require('./ai-knowledge');
+const {evidenceFromArchive}=require('./log-evidence');
 const {parseVersionMessage,verifySlack}=require('./version-message');
 const { Transform }=require('node:stream');
 const {pipeline}=require('node:stream/promises');
@@ -15,8 +17,9 @@ const SOFTWARE=new Set(['macOS','OBS','Shade','Stream Deck','OBSBOT Center','Ins
 const safeStr=(value,max=160)=>String(value??'').slice(0,max);
 const iso=()=>new Date().toISOString();
 const active=j=>activeStatuses.has(j.status);
+const idle=m=>m?.obsRunning===true&&m.obsWebSocketAuthenticated===true&&m.streamingActive===false&&m.streamReconnecting===false&&m.recordingActive===false&&m.replayBufferActive===false&&m.virtualCameraActive===false;
 const uuid=/^[0-9a-f-]{36}$/i;
-function createOperations({dataDir,requirePermission,agentByToken,readJson,sendJson,agents,roomName,roomSamples,offlineMs=30000,recoveryMaster=process.env.SWISH_OPS_RECOVERY_ENABLED==='1'}){
+function createOperations({dataDir,requirePermission,agentByToken,readJson,sendJson,agents,roomName,roomSamples,incidents=()=>[],offlineMs=30000,recoveryMaster=process.env.SWISH_OPS_RECOVERY_ENABLED==='1',restartMaster=process.env.SWISH_OPS_RESTART_ENABLED==='1'}){
   const root=path.join(dataDir,'operations'),archives=path.join(root,'archives'),historyDir=path.join(root,'history'),file=path.join(root,'state.json');
   fs.mkdirSync(archives,{recursive:true,mode:0o700});
   fs.mkdirSync(historyDir,{recursive:true,mode:0o700});
@@ -26,7 +29,8 @@ function createOperations({dataDir,requirePermission,agentByToken,readJson,sendJ
     const data=JSON.parse(fs.readFileSync(file,'utf8'));
     state={...state,...data};
   }
-  const uploads=new Set();
+  const uploads=new Set(),ai=createAi(root),knowledge=createKnowledge(root),evidenceCache=new Map();
+  let evidenceBusy=false;
   function save(){const tmp=file+'.tmp';fs.writeFileSync(tmp,JSON.stringify(state),{mode:0o600});fs.renameSync(tmp,file);}
   function audit(user,action,roomId,detail=''){state.audit.push({at:iso(),by:safeStr(user),action,roomId,detail:safeStr(detail,500)});state.audit=state.audit.slice(-1500);}
   function roomState(agent){return state.rooms[agent.agentId] ||= {mediaRoutingEnabled:false,recoveryEnabled:false,ipHistory:[]};}
@@ -35,7 +39,7 @@ function createOperations({dataDir,requirePermission,agentByToken,readJson,sendJ
   function policy(agent){
     const r=roomState(agent);
     return {mediaRoutingEnabled: Boolean(capable(agent)&&state.globalRouting&&r.mediaRoutingEnabled),
-      recoveryEnabled:Boolean(capable(agent)&&recoveryMaster&&r.recoveryEnabled), leaseMs:45000};
+      recoveryEnabled:Boolean(capable(agent)&&recoveryMaster&&r.recoveryEnabled), restartEnabled:Boolean(capable(agent)&&recoveryMaster&&restartMaster&&r.recoveryEnabled&&agent.capabilities.includes('ops-restart-idle-obs-v1')), leaseMs:45000};
   }
   function ingest(agent){
     const r=roomState(agent),ip=safeStr(agent.metrics?.localIp,80);let changed=false;
@@ -69,6 +73,33 @@ function createOperations({dataDir,requirePermission,agentByToken,readJson,sendJ
     }
     return [...byTime.values()].sort((a,b)=>Date.parse(a.at)-Date.parse(b.at)).slice(-9000);
   }
+  const validHours=h=>[24,168].includes(h);
+  const validQuestion=b=>typeof b.question==='string'&&b.question.trim()&&b.question.length<=1500&&validHours(b.hours);
+  async function fleetReport(hours){
+    const cutoff=Date.now()-hours*3600000;
+    const all=Object.values(agents()).slice(0,100);
+    const allIncidents=incidents().filter(i=>i.kind==='health'&&Date.parse(i.openedAt)>=cutoff);
+    const rows=[];
+    for(const agent of all){
+      const samples=await history(agent,hours);
+      const values=key=>samples.map(s=>s[key]).filter(v=>typeof v==='number'&&Number.isFinite(v));
+      const max=key=>{const v=values(key);return v.length?Math.round(Math.max(...v)*10)/10:null;};
+      const min=key=>{const v=values(key);return v.length?Math.round(Math.min(...v)*10)/10:null;};
+      const counts={};for(const i of allIncidents.filter(i=>i.agentId===agent.agentId)){const key=String(i.conditionKey||'unknown').slice(0,80);counts[key]=(counts[key]||0)+1;}
+      rows.push({roomId:agent.roomId,roomName:roomName(agent),health:agent.health||'unknown',online:online(agent),sampleCount:samples.length,peakCpu:max('cpuPercent'),peakMemoryPressure:max('memoryPressurePercent'),minimumDiskFree:min('diskFreePercent'),peakUploadMbps:max('uploadMbps'),peakDownloadMbps:max('downloadMbps'),incidentCount:Object.values(counts).reduce((a,b)=>a+b,0),incidents:counts});
+    }
+    return {hours,generatedAt:iso(),totalRooms:Object.values(agents()).length,rooms:rows,note:'Observed samples and health incidents opened within the period; gaps and sampling do not prove continuous uptime. Peak rates are interface totals, not process attribution. First 100 registered rooms shown.'};
+  }
+  async function getEvidence(job){
+    const existing=evidenceCache.get(job.id);if(existing)return existing;
+    if(evidenceBusy)throw Error('Another log analysis is running; try again shortly.');
+    evidenceBusy=true;
+    try{
+      const result=await evidenceFromArchive(path.join(archives,job.id+'.zip'));
+      evidenceCache.set(job.id,result);while(evidenceCache.size>12)evidenceCache.delete(evidenceCache.keys().next().value);
+      return result;
+    }finally{evidenceBusy=false;}
+  }
   function cleanup(){
     let changed=false;const now=Date.now();
     for(const job of Object.values(state.jobs)){
@@ -88,7 +119,7 @@ function createOperations({dataDir,requirePermission,agentByToken,readJson,sendJ
     if(running)return [];
     const job=Object.values(state.jobs).find(j=>j.agentId===agent.agentId&&['queued','dispatched'].includes(j.status));
     if(!job)return [];
-    if(job.type==='launch-obs'&&!policy(agent).recoveryEnabled){job.status='cancelled';job.detail='Room recovery disabled.';job.finishedAt=iso();save();return [];}
+    if((job.type==='launch-obs'&&!policy(agent).recoveryEnabled)||(job.type==='restart-idle-obs'&&(!policy(agent).restartEnabled||!idle(agent.metrics)))){job.status='cancelled';job.detail='Room recovery disabled.';job.finishedAt=iso();save();return [];}
     if(job.status==='queued'){
       job.status='dispatched';job.dispatchedAt=iso();
       if(job.type==='collect-diagnostics')job.expiresAt=new Date(Date.now()+20*60000).toISOString();
@@ -98,7 +129,7 @@ function createOperations({dataDir,requirePermission,agentByToken,readJson,sendJ
   }
   function publicRoom(agent){
     const r=roomState(agent);
-    return {supported:capable(agent),globalRouting:state.globalRouting,mediaRoutingEnabled:r.mediaRoutingEnabled,recoveryEnabled:r.recoveryEnabled,recoveryMaster,policy:policy(agent),ipHistory:r.ipHistory,online:online(agent)};
+    return {supported:capable(agent),globalRouting:state.globalRouting,mediaRoutingEnabled:r.mediaRoutingEnabled,recoveryEnabled:r.recoveryEnabled,recoveryMaster,restartMaster,policy:policy(agent),ipHistory:r.ipHistory,online:online(agent)};
   }
   function publicJob(job){const {agentId,...rest}=job;return rest;}
   function editBoolean(body,key,target){if(Object.hasOwn(body,key)){if(typeof body[key]!=='boolean')throw new Error(key+' must be a boolean');target[key]=body[key];}}
@@ -156,7 +187,7 @@ function createOperations({dataDir,requirePermission,agentByToken,readJson,sendJ
       save();return sendJson(res,200,{ok:true});
     }
     if(!p.startsWith('/api/ops/'))return sendJson(res,404,{error:'Not found.'});
-    const adminOnly=m!=='GET'||/\/jobs(?:\/|$)|\/audit$/.test(p);
+    const adminOnly=m!=='GET'||/\/jobs(?:\/|$)|\/audit$|^\/api\/ops\/(?:knowledge|ai|fleet)(?:\/|$)/.test(p);
     const user=requirePermission(req,res,adminOnly?'settings:manage':'technical:view');
     if(!user)return true; cleanup();
     if(p==='/api/ops/settings'&&m==='GET')return sendJson(res,200,{globalRouting:state.globalRouting,recoveryMaster,approvedVersions:state.approvedVersions,merakiConfigured:meraki.configured,aiConfigured:ai.configured});
@@ -164,6 +195,38 @@ function createOperations({dataDir,requirePermission,agentByToken,readJson,sendJ
       const body=await readJson(req,8192);
       if(typeof body.globalRouting!=='boolean')return sendJson(res,400,{error:'globalRouting must be boolean.'});
       state.globalRouting=body.globalRouting;audit(user.email,'global-routing',null,String(state.globalRouting));save();return sendJson(res,200,{globalRouting:state.globalRouting});
+    }
+    if(p==='/api/ops/ai/settings'&&m==='GET')return sendJson(res,200,ai.status());
+    if(p==='/api/ops/ai/settings'&&m==='POST'){
+      const body=await readJson(req,8192);
+      try{const settings=ai.setBudget(body.budgetUsd);audit(user.email,'ai-budget',null,String(settings.budgetUsd));save();return sendJson(res,200,settings);}catch(e){return sendJson(res,400,{error:e.message});}
+    }
+    if(p==='/api/ops/knowledge'&&m==='GET')return sendJson(res,200,{entries:knowledge.list()});
+    if(p==='/api/ops/knowledge'&&m==='POST'){
+      const b=await readJson(req,8192);
+      try{const entry=knowledge.put(b,user.email,id=>Boolean(findRoom(id)));audit(user.email,'approve-knowledge',entry.roomId,entry.id);save();return sendJson(res,200,{entry});}
+      catch(e){return sendJson(res,400,{error:e.message});}
+    }
+    if(p==='/api/ops/knowledge/delete'&&m==='POST'){
+      const b=await readJson(req,8192);if(!knowledge.remove(b.id))return sendJson(res,404,{error:'Knowledge entry not found.'});
+      audit(user.email,'delete-knowledge',null,safeStr(b.id));save();return sendJson(res,200,{ok:true});
+    }
+    if(p==='/api/ops/fleet/report'&&m==='GET'){
+      const hours=Number(url.searchParams.get('hours')||168);if(!validHours(hours))return sendJson(res,400,{error:'Select 24 or 168 hours.'});
+      return sendJson(res,200,await fleetReport(hours));
+    }
+    if(p==='/api/ops/fleet/preview'&&m==='POST'){
+      const b=await readJson(req,8192);if(!validQuestion(b))return sendJson(res,400,{error:'Choose a period and diagnostic question.'});
+      try{const report=await fleetReport(b.hours),aliases=report.rooms.map((r,i)=>({alias:'Room '+(i+1),roomName:r.roomName}));
+        // Only local UI receives the alias map; the provider sees no room names or IDs.
+        const context={question:b.question.trim(),hours:b.hours,report:{...report,rooms:report.rooms.map(({roomId,roomName,...r},i)=>({alias:aliases[i].alias,...r}))},knowledge:knowledge.retrieve(b.question,null)};
+        const result=ai.preview({user:user.email,scope:'fleet',context});return sendJson(res,200,{...result,aliases});}
+      catch(e){return sendJson(res,503,{error:e.message});}
+    }
+    if(p==='/api/ops/fleet/diagnose'&&m==='POST'){
+      const b=await readJson(req,8192);if(b.confirm!==true||typeof b.previewId!=='string')return sendJson(res,400,{error:'Confirm the exact AI preview.'});
+      try{const result=await ai.diagnose({user:user.email,scope:'fleet',previewId:b.previewId});audit(user.email,'ai-fleet-diagnosis',null,'Approved fleet preview');save();return sendJson(res,200,result);}
+      catch(e){return sendJson(res,503,{error:e.message});}
     }
     if(p==='/api/ops/versions'&&m==='GET')return sendJson(res,200,{approvedVersions:state.approvedVersions});
     if(p==='/api/ops/versions'&&m==='POST'){
@@ -173,7 +236,7 @@ function createOperations({dataDir,requirePermission,agentByToken,readJson,sendJ
       audit(user.email,'approve-version',null,b.app+' '+b.version);save();return sendJson(res,200,{approvedVersions:state.approvedVersions});
     }
     if(p==='/api/ops/audit'&&m==='GET')return sendJson(res,200,{audit:state.audit.slice(-200).reverse()});
-    const roomMatch=p.match(/^\/api\/ops\/rooms\/([^/]+)(?:\/(settings|jobs|history|meraki|diagnose))?$/);
+    const roomMatch=p.match(/^\/api\/ops\/rooms\/([^/]+)(?:\/(settings|jobs|history|meraki|diagnose|preview))?$/);
     if(roomMatch){
       const id=decodeURIComponent(roomMatch[1]),agent=findRoom(id);
       if(!agent)return sendJson(res,404,{error:'Room not found.'});
@@ -182,10 +245,24 @@ function createOperations({dataDir,requirePermission,agentByToken,readJson,sendJ
       if(section==='meraki'&&m==='GET'){
         try{return sendJson(res,200,await meraki.roomMeraki(agent.metrics||{}));}catch(e){return sendJson(res,503,{error:e.message});}
       }
+      if(section==='preview'&&m==='POST'){
+        const b=await readJson(req,8192);if(!validQuestion(b))return sendJson(res,400,{error:'Choose a period and diagnostic question.'});
+        if(!ai.configured)return sendJson(res,503,{error:'AI provider is not configured.'});
+        let evidence=null;
+        if(b.archiveId){
+          const job=typeof b.archiveId==='string'&&uuid.test(b.archiveId)&&state.jobs[b.archiveId];
+          if(!job||job.agentId!==agent.agentId||job.status!=='succeeded'||!job.archiveBytes||job.type!=='collect-diagnostics')return sendJson(res,404,{error:'Room diagnostic archive not available.'});
+          try{evidence={hours:job.hours,category:job.category,collectedAt:job.finishedAt,...await getEvidence(job)};}catch(e){return sendJson(res,503,{error:e.message});}
+        }
+        try{const context={question:b.question.trim(),telemetry:buildContext(agent,await history(agent,b.hours),b.hours),logEvidence:evidence,knowledge:knowledge.retrieve(b.question,id)};
+          return sendJson(res,200,ai.preview({user:user.email,scope:id,context}));}
+        catch(e){return sendJson(res,503,{error:e.message});}
+      }
       if(section==='diagnose'&&m==='POST'){
-        const body=await readJson(req,8192);
-        if(body.confirm!==true||typeof body.question!=='string'||!body.question.trim()||body.question.length>1500||![24,168].includes(body.hours))return sendJson(res,400,{error:'Confirm transmission of scoped telemetry and enter a diagnostic question.'});
-        try{const result=await ai.diagnose({agent,samples:await history(agent,body.hours),hours:body.hours,question:body.question.trim(),user:user.email});audit(user.email,'ai-diagnosis',id,'Selected room telemetry only');save();return sendJson(res,200,result);}catch(e){return sendJson(res,503,{error:e.message});}
+        const b=await readJson(req,8192);
+        if(!ai.configured)return sendJson(res,503,{error:'AI provider is not configured.'});
+        if(b.confirm!==true||typeof b.previewId!=='string')return sendJson(res,400,{error:'Review and confirm the exact AI preview first.'});
+        try{const result=await ai.diagnose({user:user.email,scope:id,previewId:b.previewId});audit(user.email,'ai-diagnosis',id,'Approved room preview');save();return sendJson(res,200,result);}catch(e){return sendJson(res,503,{error:e.message});}
       }
       if(section==='settings'&&m==='POST'){
         const b=await readJson(req,8192),r=roomState(agent);
@@ -203,15 +280,23 @@ function createOperations({dataDir,requirePermission,agentByToken,readJson,sendJ
       if(section==='jobs'&&m==='POST'){
         const b=await readJson(req,8192),type=b.type;
         if(!capable(agent))return sendJson(res,409,{error:'Agent V2 required.'});
-        if(!['collect-diagnostics','launch-obs'].includes(type))return sendJson(res,400,{error:'Unsupported action.'});
+        if(!['collect-diagnostics','launch-obs','restart-idle-obs'].includes(type))return sendJson(res,400,{error:'Unsupported action.'});
         if(Object.values(state.jobs).some(j=>j.agentId===agent.agentId&&active(j)))return sendJson(res,409,{error:'A job is already active for this room.'});
-        if(type==='launch-obs'){
-          if(!policy(agent).recoveryEnabled||!online(agent)||agent.metrics?.obsRunning!==false||b.confirm!==true)return sendJson(res,409,{error:'Requires recovery enabled, recent stopped-OBS state and explicit confirmation.'});
-          if(Object.values(state.jobs).some(j=>j.agentId===agent.agentId&&j.type===type&&Date.now()-Date.parse(j.createdAt)<10*60000))return sendJson(res,409,{error:'Recovery cooldown active; investigate logs.'});
+        if(type==='launch-obs'||type==='restart-idle-obs'){
+          if(type==='restart-idle-obs'&&(!policy(agent).restartEnabled||!online(agent)||!idle(agent.metrics)||b.confirm!==true||b.maintenance!==true))return sendJson(res,409,{error:'Requires explicit maintenance approval and authenticated proof all OBS outputs are idle.'});
+          if(type==='launch-obs'&&(!policy(agent).recoveryEnabled||!online(agent)||agent.metrics?.obsRunning!==false||b.confirm!==true))return sendJson(res,409,{error:'Requires recovery enabled, recent stopped-OBS state and explicit confirmation.'});
+          if(Object.values(state.jobs).some(j=>j.agentId===agent.agentId&&['launch-obs','restart-idle-obs'].includes(j.type)&&Date.now()-Date.parse(j.createdAt)<10*60000))return sendJson(res,409,{error:'Recovery cooldown active; investigate logs.'});
         }else if(![24,168].includes(b.hours)||!categories.has(b.category))return sendJson(res,400,{error:'Select 24 or 168 hours and a supported log category.'});
-        const job={id:crypto.randomUUID(),agentId:agent.agentId,roomId:id,roomName:roomName(agent),type,status:'queued',createdAt:iso(),requestedBy:user.email,expiresAt:new Date(Date.now()+(type==='launch-obs'?90000:24*3600000)).toISOString(),...(type==='collect-diagnostics'?{hours:b.hours,category:b.category}:{})};
+        const job={id:crypto.randomUUID(),agentId:agent.agentId,roomId:id,roomName:roomName(agent),type,status:'queued',createdAt:iso(),requestedBy:user.email,expiresAt:new Date(Date.now()+(type!=='collect-diagnostics'?90000:24*3600000)).toISOString(),...(type==='collect-diagnostics'?{hours:b.hours,category:b.category}:{})};
         state.jobs[job.id]=job;audit(user.email,type,id,job.id);save();return sendJson(res,202,{job:publicJob(job)});
       }
+    }
+    const cancel=p.match(/^\/api\/ops\/jobs\/([^/]+)\/cancel$/);
+    if(cancel&&m==='POST'){
+      const job=uuid.test(cancel[1])&&state.jobs[cancel[1]];
+      if(!job)return sendJson(res,404,{error:'Unknown job.'});
+      if(!['queued','dispatched'].includes(job.status))return sendJson(res,409,{error:'Only jobs not yet running can be cancelled.'});
+      job.status='cancelled';job.detail='Cancelled before execution.';job.finishedAt=iso();audit(user.email,'cancel-job',job.roomId,job.id);save();return sendJson(res,200,{job:publicJob(job)});
     }
     const download=p.match(/^\/api\/ops\/jobs\/([^/]+)\/download$/);
     if(download&&m==='GET'){

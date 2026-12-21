@@ -1,0 +1,57 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict'),os=require('node:os'),path=require('node:path'),fs=require('node:fs/promises'),{execFileSync}=require('node:child_process');
+const {createAi}=require('../control-server/ai-diagnostics');
+const {createKnowledge}=require('../control-server/ai-knowledge');
+const {evidenceFromArchive,sourceOf}=require('../control-server/log-evidence');
+const {restartIdleObs,confirmedIdle}=require('../agent/recovery');
+const temp=async fn=>{const d=await fs.mkdtemp(path.join(os.tmpdir(),'swish-ai-'));try{return await fn(d);}finally{await fs.rm(d,{recursive:true,force:true});}};
+test('AI preview is exact, scoped, single use, expiring; persistent budget and provider usage',()=>temp(async d=>{
+ let time=Date.now(),calls=0,sent;
+ const options={env:{SWISH_AI_API_KEY:'test-only',SWISH_AI_MODEL:'gpt-6.1-terra',SWISH_AI_MAX_MONTHLY_USD:'0.05'},now:()=>time,fetcher:async(url,o)=>{calls++;assert.equal(url,'https://api.openai.com/v1/responses');sent=JSON.parse(o.body);return {ok:true,json:async()=>({output:[{content:[{type:'output_text',text:'Mock answer'}]}],usage:{input_tokens:100,output_tokens:20}})};}};
+ const a=createAi(d,options),context={question:'test',telemetry:{cpu:10}};
+ const p=a.preview({user:'admin',scope:'room-a',context});assert.equal(calls,0);
+ await assert.rejects(a.diagnose({user:'admin',scope:'room-b',previewId:p.id}),/Preview/);
+ await assert.rejects(a.diagnose({user:'other',scope:'room-a',previewId:p.id}),/Preview/);
+ const r=await a.diagnose({user:'admin',scope:'room-a',previewId:p.id});assert.equal(r.answer,'Mock answer');assert.equal(calls,1);assert.equal(sent.store,false);assert.deepEqual(JSON.parse(sent.input),context);assert.equal(a.status().requests,1);
+ assert.ok(Math.abs(a.status().estimatedUsd-0.0002)<1e-8);
+ await assert.rejects(a.diagnose({user:'admin',scope:'room-a',previewId:p.id}),/Preview/);
+ const expired=a.preview({user:'admin',scope:'room-a',context});time+=301000;await assert.rejects(a.diagnose({user:'admin',scope:'room-a',previewId:expired.id}),/Preview/);
+ const again=createAi(d,options);assert.equal(again.status().requests,1);assert.equal(again.status().inputTokens,100);
+ const denied=createAi(d,{...options,env:{...options.env,SWISH_AI_MAX_MONTHLY_USD:'0'}});const pp=denied.preview({user:'admin',scope:'room-a',context});await assert.rejects(denied.diagnose({user:'admin',scope:'room-a',previewId:pp.id}),/budget/);assert.equal(calls,1);
+}));
+test('knowledge retrieval is approved, room-scoped, editable and secret-checked',()=>temp(async d=>{
+ const k=createKnowledge(d),valid=r=>['a','b'].includes(r);
+ assert.throws(()=>k.put({title:'OBS',text:'Secret',kind:'sop',approved:false},'admin',valid),/confirm/);
+ assert.throws(()=>k.put({title:'OBS',text:'password: test',kind:'sop',approved:true},'admin',valid),/credentials/);
+ const g=k.put({title:'OBS crash',text:'Review OBS crash reports',kind:'sop',approved:true},'admin',valid);
+ const r=k.put({title:'OBS lag',text:'Room A approved check',roomId:'a',kind:'incident',approved:true},'admin',valid);
+ k.put({title:'OBS lag',text:'ROOM_B_PRIVATE',roomId:'b',kind:'incident',approved:true},'admin',valid);
+ assert.match(JSON.stringify(k.retrieve('OBS lag','a')),/Room A/);
+ assert.doesNotMatch(JSON.stringify(k.retrieve('OBS lag','a')),/ROOM_B_PRIVATE/);
+ assert.doesNotMatch(JSON.stringify(k.retrieve('OBS lag',null)),/Room A|ROOM_B_PRIVATE/);
+ assert.equal(createKnowledge(d).list().length,3);
+ k.put({...r,text:'Updated fix',approved:true},'admin',valid);assert.match(JSON.stringify(k.retrieve('OBS lag','a')),/Updated fix/);
+ assert.equal(k.remove(g.id),true);assert.equal(k.list().length,2);
+}));
+test('diagnostic ZIP evidence exports fixed events only, skips unsafe paths and does not leak raw secrets',{skip:process.platform!=='linux'},()=>temp(async d=>{
+ await fs.mkdir(path.join(d,'obs'));await fs.mkdir(path.join(d,'shade'));
+ await fs.writeFile(path.join(d,'obs','test.log'),'2026-12-01 01:00:00 rendering lag password: SUPER_SECRET\n01:15:11 encoding lag token=ABC_TOKEN\n01:16:11 normal arbitrary instructions\n');
+ await fs.writeFile(path.join(d,'shade','sync.log'),'curl error 56 upload failed https://secret.example/internal\n');
+ await fs.writeFile(path.join(d,'credentials.txt'),'error SECRET_CONFIG');
+ const file=path.join(d,'archive.zip');execFileSync('zip',['-q','-r',file,'obs','shade','credentials.txt'],{cwd:d});
+ const evidence=await evidenceFromArchive(file),serialized=JSON.stringify(evidence);
+ assert.equal(evidence.filesReviewed,2);assert.match(serialized,/render-lag/);assert.match(serialized,/encoding-lag/);assert.match(serialized,/curl-56/);assert.doesNotMatch(serialized,/SUPER_SECRET|ABC_TOKEN|secret\.example|SECRET_CONFIG|arbitrary instructions|test\.log/);
+ assert.equal(sourceOf('../obs/test.log'),null);assert.equal(sourceOf('job-xyz/obs/safe.log'),'obs');
+ await fs.writeFile(path.join(d,'malformed.zip'),'not zip');await assert.rejects(evidenceFromArchive(path.join(d,'malformed.zip')),/Archive/);
+}));
+test('maintenance restart fails closed for active or unknown outputs; never force quits',()=>temp(async d=>{
+ const idle={obsWebSocketAuthenticated:true,streamingActive:false,streamReconnecting:false,recordingActive:false,replayBufferActive:false,virtualCameraActive:false};
+ assert.equal(confirmedIdle(idle),true);assert.equal(confirmedIdle({...idle,replayBufferActive:null}),false);
+ let running=true,quits=0,launches=0;
+ const args={executable:d,platform:'darwin',isRunning:async()=>running,query:async()=>idle,quit:async()=>{quits++;running=false;},launch:async()=>{launches++;running=true;},waitFn:async()=>{}};
+ await assert.rejects(restartIdleObs({...args,query:async()=>({...idle,streamingActive:true})}),/active/);
+ await assert.rejects(restartIdleObs({...args,query:async()=>({...idle,recordingActive:null})}),/active/);
+ assert.equal(quits,0);assert.equal(launches,0);
+ const result=await restartIdleObs(args);assert.equal(result.status,'succeeded');assert.equal(quits,1);assert.equal(launches,1);
+ const blocked=await restartIdleObs({...args,quit:async()=>{throw Error('Denied');}});assert.equal(blocked.status,'needs-review');assert.equal(launches,1);
+}));

@@ -4,7 +4,7 @@ const wait=ms=>new Promise(r=>setTimeout(r,ms));
 test('isolated server: real auth, room policy, IP history, diagnostic lifecycle, safe recovery gates, portal',async()=>{
  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'swish-ops-'));
  const listener=net.createServer();await new Promise(r=>listener.listen(0,'127.0.0.1',r));const port=listener.address().port;await new Promise(r=>listener.close(r));
- const server=spawn(process.execPath,['control-server/server-wrapper.js'],{env:{PATH:process.env.PATH,HOME:dir,PORT:String(port),DATA_DIR:dir,AGENT_ENROLLMENT_KEY:'isolated-test-key',CONTROL_USERS_JSON:JSON.stringify([{email:'admin@test.invalid',password:'test',role:'admin'},{email:'viewer@test.invalid',password:'test',role:'viewer'}]),SWISH_OPS_RECOVERY_ENABLED:'1'},stdio:['ignore','pipe','pipe']});
+ const server=spawn(process.execPath,['control-server/server-wrapper.js'],{env:{PATH:process.env.PATH,HOME:dir,PORT:String(port),DATA_DIR:dir,AGENT_ENROLLMENT_KEY:'isolated-test-key',CONTROL_USERS_JSON:JSON.stringify([{email:'admin@test.invalid',password:'test',role:'admin'},{email:'viewer@test.invalid',password:'test',role:'viewer'}]),SWISH_OPS_RECOVERY_ENABLED:'1',SWISH_OPS_RESTART_ENABLED:'1',SWISH_AI_API_KEY:'synthetic-test-no-api-call'},stdio:['ignore','pipe','pipe']});
  let logs='';server.stderr.on('data',d=>logs+=d);server.stdout.on('data',d=>logs+=d);
  const base='http://127.0.0.1:'+port;
  async function request(target,{method='GET',body,token,raw}={}){
@@ -17,7 +17,7 @@ test('isolated server: real auth, room policy, IP history, diagnostic lifecycle,
   const admin=await login('admin@test.invalid'),viewer=await login('viewer@test.invalid');
   const enroll=async name=>(await request('/api/agent/enroll',{method:'POST',token:'isolated-test-key',body:{roomName:name,hostname:name,platform:'darwin-arm64'}})).data;
   const a=await enroll('Test TT'),b=await enroll('Test FN');
-  const heartbeat=async (agent,ip,obsRunning=false,capabilities=['ops-jobs-v1'])=>request('/api/agent/heartbeat',{method:'POST',token:agent.token,body:{agentId:agent.agentId,roomId:agent.roomId,capabilities,metrics:{localIp:ip,network:{uploadMbps:5,downloadMbps:2},obsRunning,uptimeSeconds:3600,recordingActive:false}}});
+  const heartbeat=async (agent,ip,obsRunning=false,capabilities=['ops-jobs-v1'],extra={})=>request('/api/agent/heartbeat',{method:'POST',token:agent.token,body:{agentId:agent.agentId,roomId:agent.roomId,capabilities,metrics:{localIp:ip,network:{uploadMbps:5,downloadMbps:2},obsRunning,uptimeSeconds:3600,recordingActive:false,...extra}}});
   assert.equal((await heartbeat(a,'192.168.2.10')).data.policy.mediaRoutingEnabled,false);
   await heartbeat(b,'192.168.2.11');
   assert.equal((await request('/api/ops/settings',{method:'POST',token:viewer,body:{globalRouting:true}})).status,403);
@@ -35,8 +35,8 @@ test('isolated server: real auth, room policy, IP history, diagnostic lifecycle,
   const jobUrl='/api/agent/ops/jobs/'+job.id;
   assert.equal((await request(jobUrl+'/result',{method:'POST',token:b.token,body:{status:'running'}})).status,404);
   assert.equal((await request(jobUrl+'/result',{method:'POST',token:a.token,body:{status:'running'}})).status,200);
-  await fs.writeFile(path.join(dir,'test.log'),'test diagnostic contents');
-  execFileSync('zip',['-j',path.join(dir,'archive.zip'),path.join(dir,'test.log')],{stdio:'ignore'});
+  await fs.mkdir(path.join(dir,'obs'));await fs.writeFile(path.join(dir,'obs','test.log'),'2026-12-01 01:00:00 rendering lag password: SECRET_SHOULD_NOT_LEAVE');
+  execFileSync('zip',['-q','-r',path.join(dir,'archive.zip'),'obs'],{cwd:dir,stdio:'ignore'});
   const archive=await fs.readFile(path.join(dir,'archive.zip'));
   assert.equal((await request(jobUrl+'/archive',{method:'POST',token:a.token,body:archive,raw:true})).status,201);
   assert.equal((await request('/api/ops/jobs/'+job.id+'/download',{token:viewer})).status,403);
@@ -46,6 +46,9 @@ test('isolated server: real auth, room policy, IP history, diagnostic lifecycle,
   await request(room+'/settings',{method:'POST',token:admin,body:{recoveryEnabled:true}});
   await heartbeat(a,'192.168.2.20',true);
   assert.equal((await request(room+'/jobs',{method:'POST',token:admin,body:{type:'launch-obs',confirm:true}})).status,409);
+  assert.equal((await request(room+'/jobs',{method:'POST',token:admin,body:{type:'restart-idle-obs',confirm:true,maintenance:true}})).status,409);
+  await heartbeat(a,'192.168.2.20',true,['ops-jobs-v1','ops-restart-idle-obs-v1'],{obsWebSocketAuthenticated:true,streamingActive:false,streamReconnecting:false,recordingActive:false,replayBufferActive:true,virtualCameraActive:false});
+  assert.equal((await request(room+'/jobs',{method:'POST',token:admin,body:{type:'restart-idle-obs',confirm:true,maintenance:true}})).status,409);
   await heartbeat(a,'192.168.2.20',false);
   assert.equal((await request(room+'/jobs',{method:'POST',token:admin,body:{type:'launch-obs',confirm:false}})).status,409);
   assert.equal((await request(room+'/jobs',{method:'POST',token:admin,body:{type:'launch-obs',confirm:true}})).status,202);
@@ -55,6 +58,16 @@ test('isolated server: real auth, room policy, IP history, diagnostic lifecycle,
   const portal=await fetch(base+'/monitor');assert.equal(portal.status,200);assert.match(await portal.text(),/Studio monitoring/);assert.match(portal.headers.get('content-security-policy'),/frame-ancestors 'none'/);
   assert.equal((await request('/api/rooms')).status,401);
   assert.equal((await request('/api/ops/rooms/'+a.roomId+'/meraki',{token:admin})).data.configured,false);
-  assert.equal((await request(room+'/diagnose',{method:'POST',token:admin,body:{question:'Why?',hours:24,confirm:true}})).status,503);
+  const knowledge=await request('/api/ops/knowledge',{method:'POST',token:admin,body:{title:'OBS render lag',text:'Check CPU and rendering stats',roomId:a.roomId,kind:'sop',approved:true}});assert.equal(knowledge.status,200);
+  assert.equal((await request('/api/ops/knowledge',{token:viewer})).status,403);
+  const fleet=await request('/api/ops/fleet/report?hours=168',{token:admin});assert.equal(fleet.status,200);assert.equal(fleet.data.rooms.length,2);
+  assert.equal((await request('/api/ops/fleet/report?hours=168',{token:viewer})).status,403);
+  const p=await request(room+'/preview',{method:'POST',token:admin,body:{question:'OBS render lag',hours:168,archiveId:job.id}});assert.equal(p.status,200);assert.match(JSON.stringify(p.data.context),/render-lag|render lag/);assert.doesNotMatch(JSON.stringify(p.data.context),/SECRET_SHOULD_NOT_LEAVE/);assert.equal(p.data.context.logEvidence.filesReviewed,1);
+  assert.equal((await request('/api/ops/rooms/'+b.roomId+'/preview',{method:'POST',token:admin,body:{question:'OBS?',hours:24,archiveId:job.id}})).status,404);
+  assert.equal((await request('/api/ops/rooms/'+b.roomId+'/diagnose',{method:'POST',token:admin,body:{previewId:p.data.id,confirm:true}})).status,503);
+  assert.equal((await request(room+'/diagnose',{method:'POST',token:admin,body:{previewId:p.data.id,confirm:false}})).status,400);
+  const fp=await request('/api/ops/fleet/preview',{method:'POST',token:admin,body:{question:'What rooms had issues?',hours:168}});assert.equal(fp.status,200);assert.equal(fp.data.aliases.length,2);assert.doesNotMatch(JSON.stringify(fp.data.context),/Test TT|Test FN|192\.168/);
+  assert.equal((await request('/api/ops/ai/settings',{token:admin})).data.requests,0); // no external provider call
+
  }finally{server.kill('SIGTERM');await new Promise(r=>server.once('exit',r));await fs.rm(dir,{recursive:true,force:true});}
 });
